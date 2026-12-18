@@ -1,0 +1,32 @@
+# First-response SLA, in minutes, by customer tier and ticket priority.
+#
+# Tier is a fact from the CRM, never inferred from ticket text. Intake sets priority to
+# "normal"; triage can raise it later, and the deadline is recomputed from the same table.
+# "unknown" covers senders the CRM does not know, or a CRM that could not be reached.
+# These are demo values: set your own.
+
+enterprise:
+  urgent: 30
+  high: 60
+  normal: 240
+  low: 480
+business:
+  urgent: 60
+  high: 240
+  normal: 480
+  low: 1440
+starter:
+  urgent: 240
+  high: 480
+  normal: 1440
+  low: 2880
+free:
+  urgent: 1440
+  high: 2880
+  normal: 4320
+  low: 4320
+unknown:
+  urgent: 1440
+  high: 2880
+  normal: 4320
+  low: 4320

@@ -1,0 +1,103 @@
+# The whole stack on one machine: `docker compose up -d`.
+#
+# Profiles: services without a profile are "core". The observability profile (Langfuse,
+# ClickHouse, Valkey, MinIO) arrives with milestone 6 and stays optional, so a small
+# machine can leave it off. Ports bind to localhost only: milestone 1 has no auth.
+
+name: support-copilot
+
+x-app: &app
+  build: .
+  image: support-copilot:dev
+  restart: unless-stopped
+  environment: &app-env
+    DATABASE_URL: postgresql://copilot_app:${APP_DB_PASSWORD:-app}@postgres:5432/copilot
+    MOCK_SYSTEMS_URL: http://mock-systems:8100
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: copilot_owner
+      POSTGRES_PASSWORD: ${OWNER_DB_PASSWORD:-owner}
+      POSTGRES_DB: copilot
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U copilot_owner -d copilot"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # One-shot: schema migrations, role passwords, job-queue schema, grants.
+  migrate:
+    build: .
+    image: support-copilot:dev
+    command: ["copilot", "migrate"]
+    environment:
+      OWNER_DATABASE_URL: postgresql://copilot_owner:${OWNER_DB_PASSWORD:-owner}@postgres:5432/copilot
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-app}
+      MOCK_DB_PASSWORD: ${MOCK_DB_PASSWORD:-mock}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # Simulated CRM, billing, subscriptions and entitlements, with fault injection.
+  mock-systems:
+    <<: *app
+    command: ["uvicorn", "copilot.mock_systems.app:app", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      MOCK_DATABASE_URL: postgresql://mock_systems:${MOCK_DB_PASSWORD:-mock}@postgres:5432/copilot
+    ports:
+      - "127.0.0.1:8100:8100"
+
+  api:
+    <<: *app
+    command: ["uvicorn", "copilot.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  # Runs LangGraph cases (milestone 2+) and scheduled jobs. Scale with --scale worker=N.
+  worker:
+    <<: *app
+    command: ["procrastinate", "--app=copilot.queue.app", "worker", "--queues=tickets,maintenance"]
+
+  opa:
+    image: openpolicyagent/opa:1.23.3
+    restart: unless-stopped
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "/policies"]
+    volumes:
+      - ./policies:/policies:ro
+    ports:
+      - "127.0.0.1:8181:8181"
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    # On a machine with an NVIDIA GPU and the container toolkit, uncomment:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025"   # web inbox
+      - "127.0.0.1:1025:1025"   # SMTP
+
+volumes:
+  pgdata:
+  ollama:

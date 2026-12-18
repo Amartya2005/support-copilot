@@ -1,0 +1,46 @@
+[project]
+name = "copilot"
+version = "0.1.0"
+description = "SaaS Support Ops Copilot: LLMs propose, deterministic code decides, Postgres records everything."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.29.0",
+    "lingua-language-detector>=2.2.0",
+    "procrastinate>=3.0",
+    "psycopg[binary,pool]>=3.2",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.5",
+    "tenacity>=9.2.1",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[project.scripts]
+copilot = "copilot.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "asgi-lifespan>=2.1.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC"]

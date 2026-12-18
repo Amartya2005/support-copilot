@@ -1,0 +1,57 @@
+"""Settings, read from environment variables (and a .env file in development)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # Connection used by the API and worker: the restricted copilot_app role.
+    database_url: str = "postgresql://copilot_app:app@localhost:5432/copilot"
+    # Connection used only by `copilot migrate` and `copilot seed`.
+    owner_database_url: str = "postgresql://copilot_owner:owner@localhost:5432/copilot"
+    # Connection used by the simulated company systems: the mock_systems role.
+    mock_database_url: str = "postgresql://mock_systems:mock@localhost:5432/copilot"
+
+    # Role passwords the migration runner sets. Change them outside a demo.
+    app_db_password: str = "app"
+    mock_db_password: str = "mock"
+
+    # Simulated company systems, reached only through adapters.
+    mock_systems_url: str = "http://localhost:8100"
+    adapter_timeout_seconds: float = 3.0
+    adapter_max_attempts: int = 3
+    circuit_failure_threshold: int = 5
+    circuit_reset_seconds: float = 30.0
+
+    # Schema migrations and grants applied by `copilot migrate`.
+    db_dir: Path = PROJECT_ROOT / "db"
+
+    # Intake.
+    sla_config_path: Path = PROJECT_ROOT / "config" / "sla.yaml"
+    # ISO 639-1 codes the language detector chooses between. Fewer languages make
+    # detection faster and more accurate on short messages.
+    detect_languages: list[str] = Field(
+        default=["en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "nb", "fi", "pl",
+                 "cs", "tr", "ru", "uk", "ar", "hi", "ja", "ko", "zh", "id", "vi"]
+    )
+    language_min_confidence: float = 0.5
+    # A customer reply to a resolved ticket within this window reopens it; later replies
+    # start a new ticket.
+    reopen_window_days: int = 7
+
+    # Worker.
+    worker_queue: str = "tickets"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

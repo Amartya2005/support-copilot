@@ -1,0 +1,127 @@
+"""Test fixtures: a throwaway database per test session, migrated and seeded, and the API and
+simulated systems wired together in-process.
+
+Needs a Postgres server with pgvector. Point TEST_ADMIN_URL at a superuser connection
+(default: the local copilot_owner on localhost:5432).
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+import psycopg
+import pytest
+from asgi_lifespan import LifespanManager
+from psycopg.rows import dict_row
+
+from copilot.config import Settings, get_settings
+from copilot.migrate import run_migrations
+from copilot.seed import SeedResult, seed_database
+
+ADMIN_URL = os.environ.get("TEST_ADMIN_URL",
+                           "postgresql://copilot_owner:owner@localhost:5432/postgres")
+
+
+def _with_db(url: str, dbname: str, user: str | None = None, password: str | None = None) -> str:
+    parts = urlsplit(url)
+    netloc = parts.netloc
+    if user:
+        host = netloc.split("@", 1)[-1]
+        netloc = f"{user}:{password}@{host}"
+    return urlunsplit((parts.scheme, netloc, f"/{dbname}", parts.query, parts.fragment))
+
+
+@pytest.fixture(scope="session")
+def settings() -> Iterator[Settings]:
+    dbname = f"copilot_test_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{dbname}"')
+    s = Settings(
+        owner_database_url=_with_db(ADMIN_URL, dbname),
+        database_url=_with_db(ADMIN_URL, dbname, "copilot_app", "app-test"),
+        mock_database_url=_with_db(ADMIN_URL, dbname, "mock_systems", "mock-test"),
+        app_db_password="app-test",
+        mock_db_password="mock-test",
+        mock_systems_url="http://systems",
+        adapter_timeout_seconds=2.0,
+        circuit_failure_threshold=1000,  # tests exercise the breaker on its own
+    )
+    run_migrations(s)
+    # Code that reads settings from the environment (worker tasks) sees the test database.
+    saved = {k: os.environ.get(k) for k in ("DATABASE_URL",)}
+    os.environ["DATABASE_URL"] = s.database_url
+    get_settings.cache_clear()
+    try:
+        yield s
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        get_settings.cache_clear()
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE "{dbname}" WITH (FORCE)')
+
+
+@pytest.fixture(scope="session")
+def world(settings: Settings) -> SeedResult:
+    return seed_database(settings.owner_database_url, n_customers=60, seed=7)
+
+
+@pytest.fixture
+def owner(settings: Settings) -> Iterator[psycopg.Connection]:
+    with psycopg.connect(settings.owner_database_url, autocommit=True, row_factory=dict_row) as c:
+        yield c
+
+
+@pytest.fixture
+def app_conn(settings: Settings) -> Iterator[psycopg.Connection]:
+    with psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row) as c:
+        yield c
+
+
+@pytest.fixture
+async def systems(settings: Settings, world: SeedResult):
+    """The simulated company systems, with a fault injector the test controls."""
+    from copilot.mock_systems.app import create_app
+    from copilot.mock_systems.faults import FaultInjector
+
+    faults = FaultInjector(seed=1)
+    app = create_app(settings, faults)
+    async with LifespanManager(app) as manager:
+        yield manager.app, faults
+
+
+@pytest.fixture
+async def systems_client(systems) -> AsyncIterator[httpx.AsyncClient]:
+    app, _ = systems
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://systems") as client:
+        yield client
+
+
+@pytest.fixture
+def faults(systems):
+    return systems[1]
+
+
+@pytest.fixture
+async def api(settings: Settings, systems) -> AsyncIterator[httpx.AsyncClient]:
+    from copilot.api.main import create_app
+
+    systems_app, _ = systems
+    app = create_app(settings, systems_transport=httpx.ASGITransport(app=systems_app),
+                     adapter_backoff=0)
+    async with LifespanManager(app) as manager:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=manager.app),
+                                     base_url="http://api") as client:
+            yield client
+
+
+def unique_email(prefix: str = "user") -> str:
+    return f"{prefix}.{uuid.uuid4().hex[:10]}@nowhere.example"
