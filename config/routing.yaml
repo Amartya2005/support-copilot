@@ -1,0 +1,47 @@
+# Deterministic routing: every threshold the router uses. Demo values, to be tuned on the
+# evaluation set (milestone 7). Changing a number here needs no code change.
+
+confidence:
+  # Nearest-neighbour check over labelled example tickets (data/triage_examples.jsonl).
+  knn_k: 7
+  # Below this share of votes the neighbours have no clear opinion and the check is skipped.
+  knn_min_share: 0.5
+  # Reranker score (0..1) the best evidence chunk must reach.
+  min_evidence_score: 0.35
+
+grounding:
+  # Attempts at a draft that passes the grounding check; after the last one, escalate.
+  max_attempts: 2
+
+# Per category: the policy document retrieval always includes, the company systems whose
+# facts the answer depends on (if one is down, escalate rather than guess), and whether the
+# customer must be identified in the CRM before anything account-specific is said.
+categories:
+  billing_dispute:
+    policy_document: policies/refund-policy
+    requires_systems: [billing, subs]
+    requires_customer: true
+  access_problem:
+    policy_document: policies/access-policy
+    requires_systems: [entitlements, billing]
+    requires_customer: true
+  account_change:
+    policy_document: policies/account-changes-policy
+    requires_systems: [subs]
+    requires_customer: true
+  product_error:
+    policy_document: null
+    requires_systems: []
+    requires_customer: false
+  urgent_incident:
+    policy_document: policies/incident-policy
+    requires_systems: []
+    requires_customer: false
+  general_question:
+    policy_document: null
+    requires_systems: []
+    requires_customer: false
+  # Security (account takeover, data exposure) never gets an automated answer: it goes
+  # straight to the security queue at top priority, before any retrieval or drafting.
+  security:
+    escalate_to: security

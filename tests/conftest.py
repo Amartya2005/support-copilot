@@ -123,5 +123,19 @@ async def api(settings: Settings, systems) -> AsyncIterator[httpx.AsyncClient]:
             yield client
 
 
+@pytest.fixture(scope="session")
+async def kb(settings: Settings):
+    """The help center and triage examples indexed with the hashing embedder."""
+    from copilot.kb.ingest import ingest_knowledge, ingest_triage_examples
+    from tests.fakes import HashEmbedder
+
+    embedder = HashEmbedder()
+    async with await psycopg.AsyncConnection.connect(settings.database_url, row_factory=dict_row,
+                                                     autocommit=True) as conn:
+        knowledge = await ingest_knowledge(conn, embedder, settings.knowledge_dir)
+        examples = await ingest_triage_examples(conn, embedder, settings.triage_examples_path)
+    return knowledge, examples
+
+
 def unique_email(prefix: str = "user") -> str:
     return f"{prefix}.{uuid.uuid4().hex[:10]}@nowhere.example"

@@ -1,4 +1,4 @@
-"""Command line: copilot migrate | seed | verify-audit"""
+"""Command line: copilot migrate | seed | ingest | verify-audit | run-ticket"""
 
 from __future__ import annotations
 
@@ -48,6 +48,46 @@ def _verify_audit(_: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def _ingest(args: argparse.Namespace) -> int:
+    """Index the help center and the labelled triage examples (embeddings via the model server)."""
+    import httpx
+
+    from copilot.graph.deps import model_clients
+    from copilot.kb.ingest import ingest_knowledge, ingest_triage_examples
+    from copilot.llm.config import ModelsConfig
+
+    settings = get_settings()
+
+    async def run() -> dict:
+        async with httpx.AsyncClient() as http:
+            models = ModelsConfig.from_file(settings.models_config_path)
+            _, embedder, _ = model_clients(settings, models, http)
+            async with await psycopg.AsyncConnection.connect(
+                settings.database_url, row_factory=dict_row
+            ) as conn:
+                kb = await ingest_knowledge(conn, embedder, settings.knowledge_dir, force=args.force)
+                examples = await ingest_triage_examples(conn, embedder, settings.triage_examples_path)
+                return {"knowledge": kb, "triage_examples": examples}
+
+    print(json.dumps(asyncio.run(run()), indent=2))
+    return 0
+
+
+def _run_ticket(args: argparse.Namespace) -> int:
+    """Run the case graph for one ticket in this process (no worker), for debugging."""
+    from copilot.worker.tasks import get_runner
+
+    async def run() -> dict:
+        runner = await get_runner()
+        try:
+            return await runner.run(args.ticket_id)
+        finally:
+            await runner.deps.aclose()
+
+    print(json.dumps(asyncio.run(run()), indent=2, default=str))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="copilot")
@@ -59,6 +99,14 @@ def main(argv: list[str] | None = None) -> int:
     seed.add_argument("--customers", type=int, default=300)
     seed.add_argument("--seed", type=int, default=42)
     seed.set_defaults(fn=_seed)
+
+    ingest = sub.add_parser("ingest", help="index knowledge/ and the triage examples")
+    ingest.add_argument("--force", action="store_true", help="re-embed every document")
+    ingest.set_defaults(fn=_ingest)
+
+    run_ticket = sub.add_parser("run-ticket", help="run the case graph for one ticket, in process")
+    run_ticket.add_argument("ticket_id", type=int)
+    run_ticket.set_defaults(fn=_run_ticket)
 
     sub.add_parser("verify-audit", help="re-walk every audit hash chain").set_defaults(
         fn=_verify_audit)

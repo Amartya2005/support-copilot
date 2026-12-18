@@ -1,0 +1,41 @@
+{"id": "ex-001", "category": "billing_dispute", "product_area": "billing", "text": "I was charged twice for this month's invoice, please refund one of them"}
+{"id": "ex-002", "category": "billing_dispute", "product_area": "billing", "text": "There are two identical payments on my card statement for our subscription"}
+{"id": "ex-003", "category": "billing_dispute", "product_area": "billing", "text": "Why was I billed for 12 seats when we only have 8 people?"}
+{"id": "ex-004", "category": "billing_dispute", "product_area": "billing", "text": "My invoice amount is higher than last month and I don't understand why"}
+{"id": "ex-005", "category": "billing_dispute", "product_area": "billing", "text": "Please refund the double payment taken on the 1st"}
+{"id": "ex-006", "category": "billing_dispute", "product_area": "billing", "text": "We were charged after cancelling, I want my money back"}
+{"id": "ex-007", "category": "billing_dispute", "product_area": "billing", "text": "Ich wurde zweimal für dieselbe Rechnung belastet"}
+{"id": "ex-008", "category": "billing_dispute", "product_area": "billing", "text": "Me cobraron dos veces la suscripción este mes"}
+{"id": "ex-009", "category": "access_problem", "product_area": "access", "text": "My team cannot access the dashboard since this morning, it says AUTH-403"}
+{"id": "ex-010", "category": "access_problem", "product_area": "access", "text": "I can't sign in, the password reset email never arrives"}
+{"id": "ex-011", "category": "access_problem", "product_area": "access", "text": "Lost my phone with the authenticator app and can't log in"}
+{"id": "ex-012", "category": "access_problem", "product_area": "access", "text": "Our workspace says it is suspended and nobody can log in"}
+{"id": "ex-013", "category": "access_problem", "product_area": "access", "text": "SSO login loops back to the sign in page"}
+{"id": "ex-014", "category": "access_problem", "product_area": "access", "text": "New member was invited but gets an error when signing in"}
+{"id": "ex-015", "category": "access_problem", "product_area": "access", "text": "Je n'arrive plus à me connecter à mon espace de travail"}
+{"id": "ex-016", "category": "account_change", "product_area": "account", "text": "Please upgrade us from Starter to Business"}
+{"id": "ex-017", "category": "account_change", "product_area": "account", "text": "We want to reduce our seats from 20 to 15 next month"}
+{"id": "ex-018", "category": "account_change", "product_area": "account", "text": "How do I change the billing contact email on our account?"}
+{"id": "ex-019", "category": "account_change", "product_area": "account", "text": "Can you move us to annual billing?"}
+{"id": "ex-020", "category": "account_change", "product_area": "account", "text": "We need to transfer workspace ownership to a colleague"}
+{"id": "ex-021", "category": "account_change", "product_area": "account", "text": "Please delete our workspace and all data"}
+{"id": "ex-022", "category": "product_error", "product_area": "dashboard", "text": "The dashboard shows DASH-500 when I open the sales report"}
+{"id": "ex-023", "category": "product_error", "product_area": "exports", "text": "CSV export fails with EXPORT-413"}
+{"id": "ex-024", "category": "product_error", "product_area": "dashboard", "text": "Charts are empty even though we have data for last week"}
+{"id": "ex-025", "category": "product_error", "product_area": "integrations", "text": "Our webhooks stopped being delivered yesterday"}
+{"id": "ex-026", "category": "product_error", "product_area": "dashboard", "text": "The page is extremely slow when loading our main dashboard"}
+{"id": "ex-027", "category": "product_error", "product_area": "integrations", "text": "Webhook signature verification fails on our server"}
+{"id": "ex-028", "category": "urgent_incident", "product_area": "incidents", "text": "Everything is down for our whole company, nobody can load anything"}
+{"id": "ex-029", "category": "urgent_incident", "product_area": "incidents", "text": "Your service is returning errors for all our users right now, this is critical"}
+{"id": "ex-030", "category": "urgent_incident", "product_area": "incidents", "text": "Production outage: API calls failing since 10:00 UTC for everyone"}
+{"id": "ex-031", "category": "urgent_incident", "product_area": "incidents", "text": "Is there an outage? Multiple teams report the app won't load"}
+{"id": "ex-032", "category": "security", "product_area": "access", "text": "Someone logged into my account from another country, I did not do that"}
+{"id": "ex-033", "category": "security", "product_area": "access", "text": "I think our account was hacked, there are users I don't recognise"}
+{"id": "ex-034", "category": "security", "product_area": "general", "text": "I can see another company's data in my dashboard"}
+{"id": "ex-035", "category": "security", "product_area": "access", "text": "Please change the email on the owner account to this new address urgently, I'm the CEO"}
+{"id": "ex-036", "category": "security", "product_area": "general", "text": "Our API key was leaked on GitHub, what should we do?"}
+{"id": "ex-037", "category": "general_question", "product_area": "general", "text": "Do you have a mobile app?"}
+{"id": "ex-038", "category": "general_question", "product_area": "general", "text": "What are your support hours?"}
+{"id": "ex-039", "category": "general_question", "product_area": "general", "text": "Is there an API rate limit?"}
+{"id": "ex-040", "category": "general_question", "product_area": "billing", "text": "How much does the Business plan cost per seat?"}
+{"id": "ex-041", "category": "general_question", "product_area": "general", "text": "Where can I find your product roadmap?"}

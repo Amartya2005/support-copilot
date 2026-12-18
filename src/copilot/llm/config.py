@@ -1,0 +1,55 @@
+"""models.yaml and routing.yaml, loaded and validated."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class RoleConfig(BaseModel):
+    model: str
+    fallback: str | None = None
+    temperature: float = 0.0
+    think: bool = False
+    max_tokens: int = 2048
+
+
+class ModelsConfig(BaseModel):
+    backend: Literal["ollama", "openai"] = "ollama"
+    roles: dict[str, RoleConfig]
+    embeddings: dict = Field(default_factory=dict)
+    reranker: dict = Field(default_factory=dict)
+
+    @classmethod
+    def from_file(cls, path: Path) -> ModelsConfig:
+        return cls.model_validate(yaml.safe_load(Path(path).read_text()))
+
+
+class CategoryRule(BaseModel):
+    policy_document: str | None = None
+    requires_systems: list[str] = Field(default_factory=list)
+    requires_customer: bool = False
+    escalate_to: str | None = None
+
+
+class ConfidenceConfig(BaseModel):
+    knn_k: int = 7
+    knn_min_share: float = 0.5
+    min_evidence_score: float = 0.35
+
+
+class GroundingConfig(BaseModel):
+    max_attempts: int = 2
+
+
+class RoutingConfig(BaseModel):
+    confidence: ConfidenceConfig = ConfidenceConfig()
+    grounding: GroundingConfig = GroundingConfig()
+    categories: dict[str, CategoryRule]
+
+    @classmethod
+    def from_file(cls, path: Path) -> RoutingConfig:
+        return cls.model_validate(yaml.safe_load(Path(path).read_text()))

@@ -13,7 +13,7 @@ from psycopg.types.json import Jsonb
 
 ActorType = Literal["system", "node", "person"]
 EventType = Literal[
-    "received", "message_received", "classified", "context_fetched", "retrieved", "proposed",
+    "received", "message_received", "classified", "context_fetched", "retrieved", "drafted", "proposed",
     "grounding_checked", "policy_decided", "approval_requested", "approved", "rejected", "edited",
     "executed", "retried", "fallback_used", "escalated", "replied", "follow_up_scheduled",
     "reopened", "closed", "integrity_checked",

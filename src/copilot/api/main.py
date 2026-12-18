@@ -20,6 +20,7 @@ from copilot.adapters import build_adapters
 from copilot.config import Settings, get_settings
 from copilot.db import open_pool
 from copilot.domain import InboundMessage, Ticket, TicketStatus
+from copilot.graph.grounding import strip_citations
 from copilot.intake.service import IntakeRejected, IntakeResult, IntakeService
 from copilot.intake.sla import SlaPolicy
 
@@ -160,8 +161,26 @@ class MessageOut(BaseModel):
     created_at: datetime
 
 
+class DraftOut(BaseModel):
+    """A reply drafted for a person to review. `reply` is the customer-facing text with the
+    citation markers removed; `body` keeps them for the reviewer."""
+
+    id: int
+    issue_id: int | None
+    body: str
+    reply: str
+    internal_note: str | None
+    citations: list[str]
+    grounding: dict
+    model: str
+    prompt_version: str
+    status: str
+    created_at: datetime
+
+
 class TicketDetail(Ticket):
     messages: list[MessageOut]
+    drafts: list[DraftOut] = []
 
 
 class AuditEventOut(BaseModel):
@@ -222,6 +241,10 @@ def _tickets_router() -> APIRouter:
                 "SELECT * FROM support.messages WHERE ticket_id = %s ORDER BY created_at, id",
                 [ticket["id"]])
             ticket["messages"] = await cur.fetchall()
+            cur = await conn.execute(
+                "SELECT * FROM support.drafts WHERE ticket_id = %s ORDER BY created_at DESC",
+                [ticket["id"]])
+            ticket["drafts"] = [{**d, "reply": strip_citations(d["body"])} for d in await cur.fetchall()]
         return ticket
 
     @router.get("/{key}/audit", response_model=AuditTrail)

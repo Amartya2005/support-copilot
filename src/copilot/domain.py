@@ -12,8 +12,8 @@ Channel = Literal["email", "web_form", "chat"]
 Tier = Literal["free", "starter", "business", "enterprise", "unknown"]
 TierSource = Literal["crm", "not_found", "crm_unavailable"]
 Priority = Literal["low", "normal", "high", "urgent"]
-TicketStatus = Literal["received", "processing", "awaiting_approval", "awaiting_customer",
-                       "escalated", "resolved", "closed"]
+TicketStatus = Literal["received", "processing", "draft_ready", "awaiting_approval",
+                       "awaiting_customer", "escalated", "resolved", "closed"]
 
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -62,6 +62,8 @@ class Ticket(BaseModel):
     priority: Priority
     language: str | None
     language_confidence: float | None
+    queue: str | None = None
+    escalation_reason: str | None = None
     sla_due_at: datetime
     created_at: datetime
     updated_at: datetime

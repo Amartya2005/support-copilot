@@ -48,6 +48,17 @@ class Settings(BaseSettings):
     # start a new ticket.
     reopen_window_days: int = 7
 
+    # Models (milestone 2). Ollama serves chat and embeddings in development; the reranker
+    # is a text-embeddings-inference server.
+    llm_base_url: str = "http://localhost:11434"
+    embeddings_base_url: str | None = None  # defaults to llm_base_url
+    reranker_url: str = "http://localhost:8080"
+    models_config_path: Path = PROJECT_ROOT / "config" / "models.yaml"
+    routing_config_path: Path = PROJECT_ROOT / "config" / "routing.yaml"
+    prompts_dir: Path = PROJECT_ROOT / "prompts"
+    knowledge_dir: Path = PROJECT_ROOT / "knowledge"
+    triage_examples_path: Path = PROJECT_ROOT / "data" / "triage_examples.jsonl"
+
     # Worker.
     worker_queue: str = "tickets"
 

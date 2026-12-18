@@ -6,10 +6,12 @@ recorded in public.schema_migrations, so running this twice is safe.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
 import psycopg
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from procrastinate.schema import SchemaManager
 from psycopg import sql
 
@@ -52,6 +54,14 @@ def run_migrations(settings: Settings, conninfo: str | None = None) -> list[str]
             with conn.transaction():
                 conn.execute(SchemaManager.get_schema())
 
+        # LangGraph checkpoint tables (idempotent; the library tracks its own migrations).
+        asyncio.run(_setup_checkpointer(conninfo or settings.owner_database_url))
+
         with conn.transaction():
             conn.execute((db_dir / "grants.sql").read_text())
     return applied_now
+
+
+async def _setup_checkpointer(conninfo: str) -> None:
+    async with AsyncPostgresSaver.from_conn_string(conninfo) as saver:
+        await saver.setup()

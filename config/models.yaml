@@ -1,0 +1,33 @@
+# Which model plays each role. Model names change quickly, so they live here and never in
+# code. Re-run the evaluation set before switching.
+#
+# backend: "ollama" (native API, development) or "openai" (any OpenAI-compatible server,
+# e.g. vLLM on a Linux GPU box). Set LLM_BASE_URL to the server's address.
+
+backend: ollama
+
+roles:
+  # Runs on every ticket: speed matters most, and classifying into a fixed schema is
+  # well within a 4B model.
+  triage:
+    model: qwen3.5:4b
+    fallback: qwen3.5:9b
+    temperature: 0
+    think: false
+    max_tokens: 1024
+  # Reasons over context, policy and evidence; thinking on, because this is where the
+  # hard decisions are.
+  resolution:
+    model: qwen3.5:9b
+    fallback: null          # on a 16 GB GPU: gpt-oss:20b
+    temperature: 0
+    think: true
+    max_tokens: 4096
+
+embeddings:
+  model: bge-m3
+  dimensions: 1024
+
+reranker:
+  # Served by Hugging Face text-embeddings-inference (the "reranker" compose service).
+  model: BAAI/bge-reranker-v2-m3
