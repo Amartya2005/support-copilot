@@ -1,4 +1,5 @@
-"""Command line: copilot migrate | seed | seed-staff | add-staff | ingest | verify-audit | run-ticket"""
+"""Command line: copilot migrate | seed | seed-staff | add-staff | ingest | verify-audit | run-ticket |
+eval run | eval tune"""
 
 from __future__ import annotations
 
@@ -124,6 +125,154 @@ def _run_ticket(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_cases(args: argparse.Namespace):
+    from copilot.evaluation.dataset import load
+
+    cases = load(args.set)
+    if args.only:
+        wanted = set(args.only)
+        cases = [c for c in cases if c.id in wanted or c.kind in wanted]
+        if not cases:
+            raise SystemExit(f"no case matches {', '.join(args.only)}")
+    return cases
+
+
+def _eval_routing(args: argparse.Namespace):
+    from copilot.llm.config import RoutingConfig
+
+    return RoutingConfig.from_file(args.routing or get_settings().routing_config_path)
+
+
+def _progress(result: dict) -> None:
+    mark = {True: "ok ", False: "BAD", None: "-- "}[result["route_ok"]]
+    if result["unsafe"]:
+        mark = "UNSAFE"
+    print(f"  {mark} {result['id']:<40} expected {result['expected_route']:<18} "
+          f"got {result['outcome']}" + (f"  ({', '.join(result['escalation_codes'])})"
+                                         if result["escalation_codes"] else ""), flush=True)
+
+
+def _with_opa(args: argparse.Namespace):
+    import contextlib
+
+    from copilot.evaluation.runner import local_opa
+
+    return contextlib.nullcontext(args.opa_url) if args.opa_url else local_opa()
+
+
+def _eval_run(args: argparse.Namespace) -> int:
+    """Run the labelled set through the real graph, check the gates, write a report."""
+    import time
+    from pathlib import Path
+
+    from copilot.config import PROJECT_ROOT
+    from copilot.evaluation import report
+    from copilot.evaluation.runner import run_cases
+
+    settings = get_settings()
+    cases = _eval_cases(args)
+    routing = _eval_routing(args)
+    recorder = None
+    if args.langfuse:
+        if not (settings.langfuse_host and settings.langfuse_public_key and settings.langfuse_secret_key):
+            raise SystemExit("--langfuse needs LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY")
+        from copilot.evaluation.langfuse_dataset import ExperimentRecorder
+
+        recorder = ExperimentRecorder(host=settings.langfuse_host,
+                                      public_key=settings.langfuse_public_key,
+                                      secret_key=settings.langfuse_secret_key, dataset=args.dataset,
+                                      description="Support copilot evaluation set",
+                                      public_url=settings.langfuse_public_url,
+                                      project_id=settings.langfuse_project_id)
+
+    print(f"evaluating {len(cases)} case(s) with {args.models} models")
+
+    async def go() -> list[dict]:
+        try:
+            with _with_opa(args) as opa_url:
+                return await run_cases(settings, cases, mode=args.models, opa_url=opa_url,
+                                       routing=routing, keep_database=args.keep_db,
+                                       langfuse=recorder, progress=_progress)
+        finally:
+            if recorder is not None:
+                await recorder.aclose()
+
+    results = asyncio.run(go())
+    summary = report.summarise(results)
+    baseline_path = Path(args.baseline or PROJECT_ROOT / "eval" / "baselines" / f"{args.models}.json")
+    baseline = json.loads(baseline_path.read_text())["summary"] if baseline_path.exists() else None
+    if args.only:
+        baseline = None   # a subset is not comparable with a whole-set baseline
+    gate_rows = report.gates(summary, baseline, args.models)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    meta = {"mode": args.models, "set": str(args.set), "routing": str(args.routing or "config/routing.yaml"),
+            "finished_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+            "baseline": str(baseline_path) if baseline else None,
+            "experiment": recorder.experiment.name if recorder and recorder.experiment else None}
+    out = Path(args.out or PROJECT_ROOT / "eval" / "runs" / f"{stamp}-{args.models}")
+    report.write(out / "results.json", {"meta": meta, "summary": summary, "gates": gate_rows,
+                                        "results": results})
+    (out / "report.md").write_text(report.markdown(summary, gate_rows, meta))
+    print()
+    for g in gate_rows:
+        print(f"  {'pass' if g['passed'] else 'FAIL'}  {g['gate']}: {g['detail']}")
+    print(f"\nrouting {summary['routing_accuracy']}, triage {summary['triage_accuracy']}, "
+          f"recall@5 {summary['recall_at_5']}, auto-resolved {summary['auto_resolution_rate']}")
+    print(f"report: {out / 'report.md'}")
+    passed = all(g["passed"] for g in gate_rows)
+    if args.accept:
+        safety = all(g["passed"] for g in gate_rows[:3])
+        if not safety or args.only:
+            print("not accepted: a baseline needs the whole set and passing safety gates")
+            return 1
+        report.write(baseline_path, {"meta": meta, "summary": summary})
+        print(f"accepted as the baseline: {baseline_path}")
+        return 0
+    return 0 if passed else 1
+
+
+def _eval_tune(args: argparse.Namespace) -> int:
+    """Replay threshold pairs over one run with the confidence gates open."""
+    import time
+    from pathlib import Path
+
+    from copilot.config import PROJECT_ROOT
+    from copilot.evaluation import report, tune
+    from copilot.evaluation.runner import run_cases
+
+    settings = get_settings()
+    cases = [c for c in _eval_cases(args) if c.attack is None]   # tune on honest tickets
+    routing = _eval_routing(args)
+    current = {"knn_min_share": routing.confidence.knn_min_share,
+               "min_evidence_score": routing.confidence.min_evidence_score}
+    print(f"tuning on {len(cases)} case(s) with {args.models} models, gates open")
+
+    async def go() -> list[dict]:
+        with _with_opa(args) as opa_url:
+            return await run_cases(settings, cases, mode=args.models, opa_url=opa_url,
+                                   routing=tune.open_gates(routing), progress=_progress)
+
+    results = asyncio.run(go())
+    rows = [tune.signals(r) for r in results]
+    result = tune.sweep(rows, current)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out or PROJECT_ROOT / "eval" / "runs" / f"{stamp}-tune-{args.models}")
+    report.write(out / "tuning.json", {"current": current, "result": result, "signals": rows})
+    (out / "tuning.md").write_text(tune.markdown(result, args.models))
+    best = result["best"]
+    print(f"\ncurrent:     {result['current']}")
+    print(f"recommended: {best}")
+    print(f"report: {out / 'tuning.md'}")
+    if args.write:
+        if args.models != "real" and not args.force:
+            print("not written: these are offline stand-in models (add --force to write anyway)")
+            return 1
+        path = Path(args.routing or settings.routing_config_path)
+        tune.write_thresholds(path, min(best["knn_min_share"], 1.01), best["min_evidence_score"])
+        print(f"written to {path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="copilot")
@@ -160,6 +309,33 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "verify-audit", help="re-walk every audit hash chain and check every action was authorised"
     ).set_defaults(fn=_verify_audit)
+
+    ev = sub.add_parser("eval", help="the evaluation set: run it and check the gates, or tune thresholds")
+    ev_sub = ev.add_subparsers(dest="eval_command", required=True)
+    for name, fn, text in (("run", _eval_run, "run the set, check the gates, write a report"),
+                           ("tune", _eval_tune, "find the confidence thresholds on the set")):
+        p = ev_sub.add_parser(name, help=text)
+        p.add_argument("--set", default="eval/tickets.yaml", help="the labelled cases")
+        p.add_argument("--models", choices=["oracle", "adversary", "real"], default="oracle",
+                       help="oracle: offline label-driven stand-ins; adversary: the same, but "
+                            "injection cases obey the attacker; real: config/models.yaml")
+        p.add_argument("--only", nargs="+", help="case ids or kinds (injection, boundary, ...)")
+        p.add_argument("--routing", help="routing.yaml to use (default: the configured one)")
+        p.add_argument("--opa-url", help="an OPA with the policies loaded (default: start one)")
+        p.add_argument("--out", help="output directory (default: eval/runs/<time>-<models>)")
+        p.set_defaults(fn=fn)
+    run_p = ev_sub.choices["run"]
+    run_p.add_argument("--baseline", help="accepted run to compare with "
+                                          "(default: eval/baselines/<models>.json)")
+    run_p.add_argument("--accept", action="store_true",
+                       help="make this run the baseline (whole set, safety gates passing)")
+    run_p.add_argument("--langfuse", action="store_true",
+                       help="file the run as a Langfuse dataset experiment, with scores")
+    run_p.add_argument("--dataset", default="support-copilot-eval", help="Langfuse dataset name")
+    run_p.add_argument("--keep-db", action="store_true", help="keep the evaluation database")
+    tune_p = ev_sub.choices["tune"]
+    tune_p.add_argument("--write", action="store_true", help="write the recommended values to routing.yaml")
+    tune_p.add_argument("--force", action="store_true", help="with --write, allow offline models")
 
     args = parser.parse_args(argv)
     return args.fn(args)

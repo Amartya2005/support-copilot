@@ -3,7 +3,7 @@
     "auto_refund_max_cents": 50000,
     "refund_lookback_days": 90,
     "min_account_age_days": 7,
-    "auto_credit_max_cents": 5000
+    "person_credit_max_cents": 5000
   },
   "action_types": ["refund_duplicate", "issue_credit", "restore_access", "reset_mfa",
               "create_incident", "change_plan"],

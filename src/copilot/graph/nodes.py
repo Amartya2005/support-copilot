@@ -206,7 +206,7 @@ class CaseNodes:
             "crm": a.crm.get_customer(cid),
             "subs": a.subs.subscription(cid),
             "billing": self._billing(cid),
-            "entitlements": a.entitlements.workspaces(cid),
+            "entitlements": self._entitlements(cid),
         }
         results = await asyncio.gather(*calls.values(), return_exceptions=True)
         for system, result in zip(calls, results, strict=True):
@@ -229,6 +229,19 @@ class CaseNodes:
                 [cid, ticket_id])
             context.prior_tickets = await cur.fetchall()
         return context
+
+    async def _entitlements(self, cid: str) -> list[dict]:
+        """Workspaces with their users, so an access answer (or an MFA reset) names only
+        people the entitlements system knows, never an address taken from the ticket.
+        Users who cannot get in are listed first; at most 50 per workspace."""
+        e = self.d.adapters.entitlements
+        workspaces, users = await asyncio.gather(e.workspaces(cid), e.users(cid))
+        for w in workspaces:
+            members = [{k: v for k, v in u.items() if k != "workspace_id"}
+                       for u in users if u.get("workspace_id") == w["id"]]
+            members.sort(key=lambda u: (u.get("status") == "active", u.get("email", "")))
+            w["users"] = members[:50]
+        return workspaces
 
     async def _billing(self, cid: str):
         b = self.d.adapters.billing
@@ -626,7 +639,7 @@ class CaseNodes:
         facts = await policy_input(proposal, ticket=state.ticket or {},
                                    issue=self._issue(state, original.issue_id), context=context,
                                    retrieved={e.chunk_id for e in state.evidence},
-                                   adapters=self.d.adapters)
+                                   adapters=self.d.adapters, proposed_by="person")
         decision = await self.d.policy.decide(facts)
         async with self.d.pool.connection() as conn, conn.transaction():
             cur = await conn.execute("SELECT coalesce(max(position), 0) + 1 AS n FROM support.proposals "

@@ -66,6 +66,19 @@ class _Context:
 
 
 _current: ContextVar[_Context | None] = ContextVar("copilot_trace", default=None)
+_propagated: ContextVar[dict[str, Any] | None] = ContextVar("copilot_trace_attributes", default=None)
+
+
+@contextlib.contextmanager
+def propagate(attributes: dict[str, Any]) -> Iterator[None]:
+    """Add these OTLP attributes to every span started inside the block (and in tasks it
+    starts). The evaluation harness uses it to put each case's run into a Langfuse
+    dataset experiment."""
+    token = _propagated.set({**(_propagated.get() or {}), **attributes})
+    try:
+        yield
+    finally:
+        _propagated.reset(token)
 
 
 def current_trace_id() -> str | None:
@@ -102,6 +115,9 @@ class Observation:
     prompt_version: str | None = None
     # Trace-level fields, set on a run's root span.
     trace: dict[str, Any] | None = None
+    # Raw OTLP attributes added to the span as they are, such as the langfuse.experiment.*
+    # attributes that tie an evaluation run's traces to a dataset experiment.
+    attributes: dict[str, Any] = field(default_factory=dict)
 
     def end(self, *, output: Any = None, level: str | None = None,
             status_message: str | None = None, **metadata: Any) -> None:
@@ -139,7 +155,8 @@ class Tracer:
         if not self.enabled or not trace_id:
             yield None
             return
-        obs = Observation(trace_id=trace_id, span_id=new_span_id(), parent_id=None, name=name,
+        obs = Observation(attributes=dict(_propagated.get() or {}),
+                          trace_id=trace_id, span_id=new_span_id(), parent_id=None, name=name,
                           type="span", start_ns=time.time_ns(), input=input,
                           metadata=dict(metadata or {}),
                           trace={"name": name, "session_id": session_id, "tags": tags or []})
@@ -162,7 +179,8 @@ class Tracer:
         if not self.enabled or ctx is None:
             yield None
             return
-        obs = Observation(trace_id=ctx.trace_id, span_id=new_span_id(), parent_id=ctx.span_id,
+        obs = Observation(attributes=dict(_propagated.get() or {}),
+                          trace_id=ctx.trace_id, span_id=new_span_id(), parent_id=ctx.span_id,
                           name=name, type=type, start_ns=time.time_ns(), input=input,
                           metadata=dict(metadata))
         token = _current.set(_Context(ctx.trace_id, obs.span_id, ctx.session_id))
@@ -187,7 +205,8 @@ class Tracer:
         ctx = _current.get()
         if not self.enabled or ctx is None:
             return None
-        obs = Observation(trace_id=ctx.trace_id, span_id=new_span_id(), parent_id=ctx.span_id,
+        obs = Observation(attributes=dict(_propagated.get() or {}),
+                          trace_id=ctx.trace_id, span_id=new_span_id(), parent_id=ctx.span_id,
                           name=name, type="generation", start_ns=start_ns, end_ns=end_ns,
                           input=input, output=output, metadata=metadata, level=level,
                           status_message=status_message, model=model,
@@ -374,6 +393,8 @@ class LangfuseTracer(Tracer):
                 a["langfuse.trace.output"] = a["langfuse.observation.output"]
             for key, value in obs.metadata.items():
                 a[f"langfuse.trace.metadata.{key}"] = _json(m.value(value))
+        for key, value in obs.attributes.items():
+            a.setdefault(key, value)
         span: dict[str, Any] = {
             "traceId": obs.trace_id, "spanId": obs.span_id, "name": obs.name, "kind": 1,
             "startTimeUnixNano": str(obs.start_ns),

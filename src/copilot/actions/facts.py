@@ -37,7 +37,10 @@ def _days(since: Any, now: datetime) -> int | None:
 
 async def policy_input(proposal: _Proposal, *, ticket: dict, issue: Issue,
                        context: CustomerContext | None, retrieved: set[str],
-                       adapters: Adapters, now: datetime | None = None) -> dict[str, Any]:
+                       adapters: Adapters, now: datetime | None = None,
+                       proposed_by: str = "model") -> dict[str, Any]:
+    """The facts OPA decides on. `proposed_by` is "person" only for an approver's edit, set by
+    the graph's edit path; nothing a model or a ticket says can set it."""
     now = now or datetime.now(UTC)
     context = context or CustomerContext(customer_id=None)
     customer = context.customer or {}
@@ -47,7 +50,7 @@ async def policy_input(proposal: _Proposal, *, ticket: dict, issue: Issue,
     refund_days = [d for d in (_days(r.get("created_at"), now) for r in context.refunds) if d is not None]
 
     facts: dict[str, Any] = {
-        "action": {"type": proposal.type, "params": proposal.params()},
+        "action": {"type": proposal.type, "params": proposal.params(), "proposed_by": proposed_by},
         "ticket": {"id": ticket.get("id"), "category": issue.category, "channel": ticket.get("channel")},
         "customer": {
             "identified": bool(customer),

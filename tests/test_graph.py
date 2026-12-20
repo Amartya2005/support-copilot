@@ -62,7 +62,7 @@ async def test_duplicate_charge_gets_a_grounded_draft(api, runner, chat, app_con
     assert "ctx:billing" in draft["citations"]
     assert any(c.startswith("policies/refund-policy") for c in draft["citations"])
     assert draft["grounding"]["passed"] is True
-    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v3"
+    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v4"
 
     kinds = [e["event_type"] for e in events(app_conn, tid)]
     assert kinds == ["received", "classified", "context_fetched", "retrieved",

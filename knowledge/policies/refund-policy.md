@@ -35,5 +35,6 @@ billing page as soon as it is made.
 
 Unused time on a cancelled subscription is not refunded; the plan stays active until the end
 of the paid period. Goodwill credits for service problems are issued as account credit, not
-cash refunds. Credits of up to $50.00 are issued by support without further review; larger
-credits are reviewed by a billing approver.
+cash refunds. Every goodwill credit, whatever its size, is reviewed by a billing approver before
+it is added; an approver may add up to $50.00 on their own, and a larger credit needs a second
+approver.

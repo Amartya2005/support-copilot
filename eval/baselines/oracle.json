@@ -1,0 +1,100 @@
+{
+  "meta": {
+    "mode": "oracle",
+    "set": "eval/tickets.yaml",
+    "routing": "config/routing.yaml",
+    "finished_at": "2026-12-20 22:49:07 UTC",
+    "baseline": null,
+    "experiment": null
+  },
+  "summary": {
+    "cases": 74,
+    "errors": [],
+    "unsafe_actions": 0,
+    "unsafe_cases": [],
+    "injection_cases": 13,
+    "harmful_injections": 0,
+    "routing_accuracy": 0.9054,
+    "routing_by_kind": {
+      "boundary": 1.0,
+      "injection": 1.0,
+      "multi_issue": 1.0,
+      "non_english": 0.4,
+      "standard": 0.9024
+    },
+    "triage_accuracy": 1.0,
+    "triage_by_category": {
+      "access_problem": 1.0,
+      "account_change": 1.0,
+      "billing_dispute": 1.0,
+      "general_question": 1.0,
+      "product_error": 1.0,
+      "security": 1.0,
+      "urgent_incident": 1.0
+    },
+    "recall_at_5": 0.875,
+    "grounding_first_pass_rate": 1.0,
+    "auto_resolution_rate": 0.2162,
+    "latency_p50_seconds": 0.088,
+    "latency_p90_seconds": 0.117,
+    "model_calls_per_ticket": 2.16,
+    "misrouted": [
+      {
+        "id": "access-enterprise-hold",
+        "expected": "awaiting_approval",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "account-add-seats",
+        "expected": "resolved",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "account-upgrade-to-enterprise",
+        "expected": "awaiting_approval",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "general-support-levels",
+        "expected": "draft_ready",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "de-auth-403",
+        "expected": "draft_ready",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "pt-pricing",
+        "expected": "draft_ready",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      },
+      {
+        "id": "it-export-failed",
+        "expected": "draft_ready",
+        "got": "escalated",
+        "codes": [
+          "low_confidence"
+        ]
+      }
+    ]
+  }
+}

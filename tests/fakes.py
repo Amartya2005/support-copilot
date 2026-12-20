@@ -1,53 +1,20 @@
 """Deterministic stand-ins for the model servers, so the graph is tested without a GPU.
 
-HashEmbedder: bag-of-words hashed into 1024 dimensions, so texts sharing words are close.
-OverlapReranker: the share of query words found in the text, in [0, 1].
+HashEmbedder and OverlapReranker live in copilot.evaluation.offline (the evaluation harness
+uses them too) and are re-exported here.
 ScriptedChat: answers per model name from a queue of strings or callables, and records
 every call, so a test can check exactly which models were asked what.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import re
 from collections import defaultdict
 from collections.abc import Callable
 
+from copilot.evaluation.offline import DIM, HashEmbedder, OverlapReranker, words  # noqa: F401
 from copilot.llm.backends import Completion, ModelUnavailable
-
-_WORD = re.compile(r"[a-z0-9]+")
-_STOP = {"the", "a", "an", "and", "or", "to", "of", "for", "my", "i", "we", "our", "is", "was",
-         "it", "in", "on", "me", "please", "this", "that", "with", "be", "are", "you", "can"}
-DIM = 1024
-
-
-def words(text: str) -> list[str]:
-    return [w for w in _WORD.findall(text.lower()) if w not in _STOP]
-
-
-class HashEmbedder:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        self.calls += 1
-        out = []
-        for text in texts:
-            v = [0.0] * DIM
-            for w in words(text):
-                v[int(hashlib.md5(w.encode()).hexdigest(), 16) % DIM] += 1.0
-            norm = math.sqrt(sum(x * x for x in v)) or 1.0
-            out.append([x / norm for x in v])
-        return out
-
-
-class OverlapReranker:
-    async def rerank(self, query: str, texts: list[str]) -> list[float]:
-        q = set(words(query))
-        return [len(q & set(words(t))) / len(q) if q else 0.0 for t in texts]
-
 
 Response = str | Callable[[list[dict]], str] | Exception
 

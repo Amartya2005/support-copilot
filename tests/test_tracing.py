@@ -102,7 +102,7 @@ async def test_a_case_run_is_one_trace_with_node_spans_and_generations(api, runn
     assert usage["input"] > 0 and usage["total"] == usage["input"] + usage["output"]
     assert "total" in json.loads(gen["attrs"]["langfuse.observation.cost_details"])
     assert json.loads(gen["attrs"]["langfuse.observation.input"])[0]["role"] == "system"
-    assert by_name["resolution.primary"]["attrs"]["langfuse.observation.prompt.version"] == "3"
+    assert by_name["resolution.primary"]["attrs"]["langfuse.observation.prompt.version"] == "4"
 
     retrieval = by_name["hybrid_search"]
     assert retrieval["parentSpanId"] == by_name["retrieve"]["spanId"]

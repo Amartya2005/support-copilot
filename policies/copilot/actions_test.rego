@@ -154,9 +154,24 @@ test_charge_already_refunded_is_denied if {
 
 credit(cents) := {"action": {"type": "issue_credit", "params": {"amount_cents": cents, "reason": "outage"}}}
 
-test_credit_limit_boundary if {
-	decide(credit(5000)).outcome == "allow"
-	d := decide(credit(5001))
+test_every_credit_needs_a_billing_approver if {
+	some cents in [1, 5000, 5001, 90000]
+	d := decide(credit(cents))
+	d.outcome == "needs_approval"
+	d.required_role == "billing_approver"
+}
+
+test_no_credit_is_allowed_automatically if {
+	every cents in [1, 5000, 5001] {
+		decide(credit(cents)).outcome == "needs_approval"
+	}
+}
+
+edited_credit(cents) := {"action": {"type": "issue_credit", "proposed_by": "person", "params": {"amount_cents": cents, "reason": "outage"}}}
+
+test_an_approvers_own_credit_needs_a_second_person_only_above_the_limit if {
+	decide(edited_credit(5000)).outcome == "allow"
+	d := decide(edited_credit(5001))
 	d.outcome == "needs_approval"
 	d.required_role == "billing_approver"
 }

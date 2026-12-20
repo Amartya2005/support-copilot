@@ -201,10 +201,20 @@ approval contains {"role": "billing_approver", "reason": msg} if {
 	msg := sprintf("the account had a refund %d days ago (within %d days)", [days, limits.refund_lookback_days])
 }
 
+# Every other automatic action rests on a record (a duplicate charge, a billing hold, the
+# owner's plan request). A goodwill credit rests only on the customer's account of a problem,
+# which a ticket can simply assert, so a person decides every credit a model proposes. An
+# approver who sets the amount themselves (an edit) needs no second person up to the limit.
+approval contains {"role": "billing_approver", "reason": "a goodwill credit rests on the customer's account of a problem, which no system of record confirms"} if {
+	action == "issue_credit"
+	object.get(input.action, "proposed_by", "model") != "person"
+}
+
 approval contains {"role": "billing_approver", "reason": msg} if {
 	action == "issue_credit"
-	params.amount_cents > limits.auto_credit_max_cents
-	msg := sprintf("the credit is above the %s automatic credit limit", [money(limits.auto_credit_max_cents)])
+	object.get(input.action, "proposed_by", "model") == "person"
+	params.amount_cents > limits.person_credit_max_cents
+	msg := sprintf("an approver's own credit above %s needs a second billing approver", [money(limits.person_credit_max_cents)])
 }
 
 approval contains {"role": "support_lead", "reason": msg} if {

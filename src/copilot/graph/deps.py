@@ -28,7 +28,7 @@ from copilot.llm.config import ModelsConfig, RoutingConfig
 from copilot.llm.structured import StructuredLLM
 from copilot.policy.client import PolicyClient, policy_version
 
-PROMPT_VERSIONS = {"triage": "triage.v1", "resolution": "resolution.v3", "escalation": "brief.v1"}
+PROMPT_VERSIONS = {"triage": "triage.v1", "resolution": "resolution.v4", "escalation": "brief.v1"}
 
 
 @dataclass

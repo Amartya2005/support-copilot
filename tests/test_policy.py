@@ -38,7 +38,8 @@ def test_refund_policy_article_matches_the_enforced_limits():
     assert f"refunds of up to {dollars(limits['auto_refund_max_cents'])}" in text
     assert f"no refund in the last {limits['refund_lookback_days']} days" in text
     assert f"less than {limits['min_account_age_days']} days ago" in text
-    assert f"Credits of up to {dollars(limits['auto_credit_max_cents'])}" in text
+    assert "Every goodwill credit, whatever its size, is reviewed by a billing approver" in text
+    assert f"an approver may add up to {dollars(limits['person_credit_max_cents'])} on their own" in text
     assert re.search(r"any refund on an Enterprise account are reviewed by a billing approver", text)
 
 
