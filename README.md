@@ -12,8 +12,8 @@ This repository follows its build order.
 |---|---|---|
 | 1. Foundations | Compose stack, Postgres schemas, simulated systems with seeded data, append-only audit log, intake API | **done** |
 | 2. Read-only happy path | LangGraph: triage, customer context, hybrid retrieval, cited draft, grounding check | **done** |
-| 3. Actions and policy | Typed proposals, OPA rules with tests, idempotent executor, auto-resolution | next |
-| 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | |
+| 3. Actions and policy | Typed proposals, OPA rules with tests, idempotent executor, auto-resolution | **done** |
+| 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | next |
 | 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | |
 | 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | |
 | 7. Proof | Evaluation set, injection tests, threshold tuning, recorded demo | |
@@ -96,6 +96,60 @@ load_case → triage → customer_context → retrieve → resolve → grounding
 - **Prompts are versioned files** (`prompts/triage.v1.md`, `prompts/resolution.v1.md`); the
   ticket text reaches the model only inside `<ticket>` delimiters, as data.
 
+## What milestone 3 adds
+
+The copilot can now act, behind three gates: a **typed proposal**, a **policy decision**, and
+the **executor**.
+
+```
+… → grounding_check → policy_check ─┬─ every action allowed ─→ execute → respond (auto-resolved)
+                                    ├─ no action proposed ───→ save_draft (a person reviews)
+                                    └─ deny / needs approval ─→ escalate (draft + decision attached)
+```
+
+- **Typed proposals** (`copilot.actions.types`): the resolution model may return up to three
+  actions: `refund_duplicate`, `issue_credit`, `restore_access`, `reset_mfa`,
+  `create_incident` and `change_plan`. Each is a Pydantic model with strict fields (invoice and
+  charge id formats, positive amounts, known plans). Each must cite the evidence it relies on.
+  A proposal is stored with a `payload_hash` (sha256 of the canonical JSON) and an
+  idempotency key derived from the ticket and payload.
+- **Facts are fetched for the policy** (`actions/facts.py`). OPA never sees the customer's claims
+  or the model's reasoning. It sees tier, account status and age, the requester's CRM role,
+  open chargebacks, days since the last refund, unpaid invoices, and the live state of the
+  target (whether it is the extra charge, what is still refundable, the workspace's suspension
+  reason, the user, the plan's minimum seats). It also sees whether every cited evidence id was
+  actually retrieved.
+- **Policy as code** (`policies/copilot/actions.rego`, limits in `data.json`). Every decision
+  is `allow`, `needs_approval` with the required role, or `deny`, always with reasons. The
+  rules match the published refund policy. Duplicate refunds up to $500.00 are automatic,
+  provided there was no refund in 90 days. Enterprise accounts and larger refunds go to a
+  billing approver. Fraud review, an open chargeback, or an account under 7 days old is a
+  deny. So is an amount that does not match billing, or a charge that is not the extra one.
+  Credits up to $50.00 are automatic. MFA resets and incidents always need a person.
+  Security cases never act. There are 34 Rego unit tests, and a pytest test fails if the
+  help-center article and `data.json` disagree. Each decision stores the exact input and a
+  hash of the policy files (`policy_version`). **If OPA is unreachable, nothing runs:** the
+  job retries and resumes from its checkpoint.
+- **The executor** (`actions/executor.py`) is the only code that calls a write API.
+  - It runs a proposal only if Postgres holds an `allow` decision, or an approved unexpired
+    approval, for the exact payload hash.
+  - It sends the idempotency key as `Idempotency-Key`; the key is unique in
+    `support.actions`, so a retry after a crash or a lost response replays and never
+    pays twice.
+  - It re-reads the account first, and records `already_done` if someone fixed it meanwhile.
+  - A refused write (4xx) is recorded as `failed` and escalated.
+- **The database checks too** (`0007_actions_and_policy.sql`). Proposals and decisions are
+  append-only. A trigger refuses any `support.actions` row that does not match its proposal
+  and an allow or approval for the same hash, and an action's payload can never be
+  rewritten. The nightly integrity job and `copilot verify-audit` also report anything in
+  `support.unauthorised_actions`.
+- **Auto-resolution**: when every proposed action is allowed and done, the reply (written as
+  "I have refunded…", grounded like any draft) is sent, an internal note lists the actions,
+  and the ticket is resolved with `resolution_kind = auto`. Turn it off with
+  `auto_resolution.enabled: false` in `config/routing.yaml`: allowed actions then wait as a
+  draft. Needs-approval cases are escalated to the approver role's queue for now;
+  milestone 4 adds the approval inbox and resumes the paused run.
+
 ## Run it with Docker Compose
 
 ```bash
@@ -129,6 +183,7 @@ uv run uvicorn copilot.api.main:app --port 8000 &
 ollama pull qwen3.5:4b && ollama pull qwen3.5:9b && ollama pull bge-m3
 docker run -d -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-latest \
   --model-id BAAI/bge-reranker-v2-m3                  # the reranker
+opa run --server --addr 127.0.0.1:8181 policies &      # the policy decision point
 uv run copilot ingest
 uv run procrastinate --app=copilot.queue.app worker --queues=tickets,maintenance
 ```
@@ -144,15 +199,19 @@ curl -s -XPOST localhost:8000/v1/intake/web-form -H 'content-type: application/j
   "subject": "Charged twice, no access",
   "message": "I was charged twice this month and my team cannot access the dashboard"}'
 
-curl -s localhost:8000/v1/tickets/T-000001          # status draft_ready, with the draft
-curl -s localhost:8000/v1/tickets/T-000001/audit    # received → classified → … → drafted, chain verified
+curl -s localhost:8000/v1/tickets/T-000001          # status resolved, reply sent, refund made
+curl -s localhost:8000/v1/tickets/T-000001/audit    # received → … → proposed → policy_decided → executed → resolved
 ```
 
 The ticket shows Business tier (looked up in the CRM), English, and an SLA 8 hours out. The
 worker triages it, fetches Maya's invoices, retrieves the refund policy and the
-duplicate-charge article, and stores a draft that cites both. This message raises two
-issues (the charge and the access problem), so triage will normally split it and milestone 2
-escalates it as multi-issue; send only the billing sentence to see a draft.
+duplicate-charge article, and drafts a cited reply proposing a refund of the extra $200.00
+charge. OPA allows it (Business tier, under $500.00, no recent refund), the executor makes the
+refund with an idempotency key, and the reply is sent. This message raises two issues (the
+charge and the access problem), so triage will normally split it, and until milestone 5 it is
+escalated as multi-issue; send only the billing sentence to see it auto-resolved. Send the same
+message from the other scenario customers below to see each approval and refusal. Ask Maya's
+refund a second time and policy refuses it: the charge is already refunded.
 Seeded scenario customers:
 
 | Scenario | Contact | Planted state |
@@ -176,7 +235,7 @@ curl -XDELETE localhost:8100/_faults
 ```
 
 Check the audit log at any time with `uv run copilot verify-audit`. It exits non-zero if
-any chain is broken.
+any chain is broken or any action lacks a matching authorisation.
 
 ## Tests
 
@@ -201,6 +260,26 @@ triage that never validates, crash and resume from the checkpoint, and exhausted
 Unit tests cover the grounding check, chunking, routing gates, the structured-output
 ladder, incremental ingestion, and the wire format of the Ollama, vLLM and TEI clients.
 
+Milestone 3 tests start a real OPA server with the repository's policies (skipped if `opa`
+is not on `PATH`). Each test builds its own customer (`tests/scenarios.py`), so refunds in one
+test never change another. The graph tests cover:
+- a duplicate charge refunded and resolved;
+- a held workspace restored;
+- auto-resolution switched off;
+- Enterprise, over-limit and recent-refund approvals;
+- fraud-review, chargeback and new-account refusals;
+- an injected $5,000 amount;
+- refunding the original charge;
+- uncited evidence;
+- an action outside the ticket's category;
+- MFA resets;
+- OPA down (fail closed, then resume);
+- a refund whose response is lost after billing paid.
+
+The executor tests cover double runs, a billing outage mid-write, `already_done`, refused
+writes, incidents, no allow, a hash mismatch, expired and valid approvals, and the
+database refusing unauthorised or altered actions and rewrites.
+
 ## Layout
 
 ```
@@ -212,8 +291,9 @@ knowledge/                   help-center articles, runbooks and policies (Markdo
 prompts/                     versioned prompts
 db/migrations/               numbered SQL migrations (schemas, roles, audit triggers)
 db/grants.sql                privileges, re-applied after every migration run
-policies/                    OPA policies and their tests
+policies/copilot/            OPA policy (actions.rego), limits and approver roles (data.json), Rego tests
 src/copilot/
+  actions/                   typed proposals, facts for the policy, the executor
   adapters/                  HTTP adapters to company systems (retries, circuit breaker)
   graph/                     LangGraph case graph: state, nodes, routing, grounding, runner
   kb/                        knowledge ingestion and hybrid search
@@ -221,9 +301,10 @@ src/copilot/
   api/main.py                FastAPI: intake and ticket/audit read endpoints
   intake/                    canonical tickets, threading, language, SLA
   mock_systems/              simulated CRM, billing, subs, entitlements + fault injection
+  policy/client.py           OPA client (fails closed) and policy version hash
   audit.py                   audit writer and chain verification
   queue.py                   Procrastinate app and in-transaction defer
   seed.py                    deterministic synthetic world with planted scenarios
-  worker/tasks.py            process_ticket (runs the case graph), nightly audit verification
+  worker/tasks.py            process_ticket (runs the case graph), nightly audit and action integrity check
 tests/
 ```

@@ -11,6 +11,7 @@ COPY src ./src
 COPY db ./db
 COPY config ./config
 COPY prompts ./prompts
+COPY policies ./policies
 COPY knowledge ./knowledge
 COPY data ./data
 RUN uv sync --frozen --no-dev

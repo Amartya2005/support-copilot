@@ -13,6 +13,14 @@ grounding:
   # Attempts at a draft that passes the grounding check; after the last one, escalate.
   max_attempts: 2
 
+auto_resolution:
+  # Run the actions policy allows, then send the reply and resolve the ticket, with no
+  # person involved. When false, allowed actions wait in a draft for review instead.
+  enabled: true
+  # Also send replies that propose no action (pure questions). Off until thresholds are
+  # tuned on the evaluation set (milestone 7): such drafts wait for a person.
+  informational_replies: false
+
 # Per category: the policy document retrieval always includes, the company systems whose
 # facts the answer depends on (if one is down, escalate rather than guess), and whether the
 # customer must be identified in the CRM before anything account-specific is said.

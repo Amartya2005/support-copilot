@@ -17,18 +17,23 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
 from copilot import audit
+from copilot.actions.executor import NotAuthorised
+from copilot.actions.facts import policy_input
+from copilot.actions.types import idempotency_key, payload_hash
 from copilot.adapters import AdapterError, AdapterUnavailable
 from copilot.graph.deps import Deps
-from copilot.graph.grounding import check_grounding, context_facts
+from copilot.graph.grounding import check_grounding, context_facts, strip_citations
 from copilot.graph.routing import gate_context, gate_retrieval, gate_triage, knn_vote
 from copilot.graph.state import (
     PRIORITY_ORDER,
     URGENCY_TO_PRIORITY,
+    ActionRecord,
     CaseState,
     CustomerContext,
     DraftOutput,
     Escalation,
     Issue,
+    ProposalRecord,
     TriageOutput,
 )
 from copilot.kb.ingest import vector_literal
@@ -299,33 +304,183 @@ class CaseNodes:
                                f"times: {'; '.join(result.reasons[:3])}")
         return update
 
-    async def save_draft(self, state: CaseState) -> dict:
+    # Policy and actions (milestone 3) -----------------------------------------------------
+
+    async def policy_check(self, state: CaseState) -> dict:
+        """Each proposal goes to OPA with facts fetched by code; the proposal, the decision and
+        the exact input OPA saw are stored together. OPA unreachable raises PolicyUnavailable:
+        the job retries and nothing runs meanwhile."""
+        assert state.draft is not None
+        issue = state.issues[0]
+        stored = await self._stored_decisions(state.run_id)
+        if stored:
+            # A crash after the decisions committed: reuse them, never decide twice.
+            return {"proposals": stored, "route": ["policy_check"],
+                    "escalation": self._policy_escalation(stored)}
+        retrieved = {e.chunk_id for e in state.evidence}
+        decided = []
+        for position, proposal in enumerate(state.draft.proposals, start=1):
+            facts = await policy_input(proposal, ticket=state.ticket or {}, issue=issue,
+                                       context=state.context, retrieved=retrieved,
+                                       adapters=self.d.adapters)
+            decided.append((position, proposal, facts, await self.d.policy.decide(facts)))
+
+        records: list[ProposalRecord] = []
+        async with self.d.pool.connection() as conn, conn.transaction():
+            for position, proposal, facts, decision in decided:
+                params = proposal.params()
+                digest = payload_hash(proposal.type, params)
+                cur = await conn.execute(
+                    "INSERT INTO support.proposals (ticket_id, issue_id, run_id, position, action_type, "
+                    "params, evidence_ids, rationale, payload_hash, idempotency_key) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    [state.ticket_id, issue.id, state.run_id, position, proposal.type, Jsonb(params),
+                     proposal.evidence_ids, proposal.rationale, digest,
+                     idempotency_key(state.ticket_id, proposal.type, params)])
+                proposal_id = (await cur.fetchone())["id"]
+                cur = await conn.execute(
+                    "INSERT INTO support.policy_decisions (proposal_id, run_id, outcome, required_role, "
+                    "reasons, input, policy_version, payload_hash) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    [proposal_id, state.run_id, decision.outcome, decision.required_role,
+                     Jsonb(decision.reasons), Jsonb(facts), self.d.policy.version, digest])
+                decision_id = (await cur.fetchone())["id"]
+                await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="resolve",
+                                   event_type="proposed", payload={
+                                       "proposal_id": proposal_id, "action_type": proposal.type,
+                                       "params": params, "evidence_ids": proposal.evidence_ids,
+                                       "payload_hash": digest})
+                await audit.record(conn, ticket_id=state.ticket_id, actor_type="node",
+                                   actor_id="policy_check", event_type="policy_decided", payload={
+                                       "proposal_id": proposal_id, "decision_id": decision_id,
+                                       "outcome": decision.outcome, "required_role": decision.required_role,
+                                       "reasons": decision.reasons, "policy_version": self.d.policy.version})
+                records.append(ProposalRecord(
+                    id=proposal_id, position=position, action_type=proposal.type, params=params,
+                    payload_hash=digest, decision_id=decision_id, outcome=decision.outcome,
+                    required_role=decision.required_role, reasons=decision.reasons))
+        return {"proposals": records, "route": ["policy_check"],
+                "escalation": self._policy_escalation(records)}
+
+    async def _stored_decisions(self, run_id: int) -> list[ProposalRecord]:
+        async with self.d.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT p.id, p.position, p.action_type, p.params, p.payload_hash, d.id AS decision_id, "
+                "d.outcome, d.required_role, d.reasons FROM support.proposals p "
+                "JOIN support.policy_decisions d ON d.proposal_id = p.id AND d.run_id = p.run_id "
+                "WHERE p.run_id = %s ORDER BY p.position", [run_id])
+            rows = await cur.fetchall()
+        return [ProposalRecord(**r) for r in rows]
+
+    @staticmethod
+    def _policy_escalation(records: list[ProposalRecord]) -> Escalation | None:
+        denied = [r for r in records if r.outcome == "deny"]
+        if denied:
+            return Escalation(
+                queue=_ACTION_QUEUE.get(denied[0].action_type, "triage"), code="policy_denied",
+                node="policy_check",
+                reason="Policy refused " + "; ".join(
+                    f"{r.action_type}: {', '.join(r.reasons)}" for r in denied))
+        pending = [r for r in records if r.outcome == "needs_approval"]
+        if pending:
+            role = pending[0].required_role or "support_lead"
+            return Escalation(
+                queue=role, code="needs_approval", node="policy_check",
+                reason="Needs approval by " + "; ".join(
+                    f"{r.required_role} for {r.action_type} ({', '.join(r.reasons)})" for r in pending))
+        return None
+
+    async def execute(self, state: CaseState) -> dict:
+        """Run every allowed action through the executor. Re-running this node (after a crash)
+        is safe: the executor finds each finished action by its idempotency key."""
+        results: list[ActionRecord] = []
+        for record in state.proposals:
+            try:
+                outcome = await self.d.executor.run(record.id)
+            except NotAuthorised as exc:
+                return {"actions": results, "route": ["execute"], "escalation": Escalation(
+                    queue="triage", code="not_authorised", node="execute", reason=str(exc))}
+            results.append(ActionRecord(**outcome.model_dump(exclude={"result"})))
+        failed = [a for a in results if a.status == "failed"]
+        escalation = None
+        if failed:
+            escalation = Escalation(
+                queue=_ACTION_QUEUE.get(failed[0].action_type, "triage"), code="action_failed",
+                node="execute",
+                reason="; ".join(f"{a.action_type} failed: {a.error}" for a in failed))
+        return {"actions": results, "route": ["execute"], "escalation": escalation}
+
+    async def respond(self, state: CaseState) -> dict:
+        """Auto-resolution: every proposed action was allowed and is done, and the reply passed
+        grounding. Send the reply, note what was done, resolve the ticket."""
+        assert state.draft is not None
+        ticket = state.ticket or {}
+        issue = state.issues[0]
+        done = [f"{a.action_type}: {a.status}" for a in state.actions]
+        reply = strip_citations(state.draft.reply)
+        async with self.d.pool.connection() as conn, conn.transaction():
+            draft_id = await self._store_draft(conn, state, status="sent", actor="respond")
+            cur = await conn.execute(
+                "INSERT INTO support.messages (ticket_id, direction, channel, author, body) "
+                "VALUES (%s, 'outbound', %s, 'copilot', %s) RETURNING id",
+                [state.ticket_id, ticket.get("channel", "email"), reply])
+            message_id = (await cur.fetchone())["id"]
+            note = "Auto-resolved. " + ("Actions: " + "; ".join(done) + ". " if done else "") + (
+                state.draft.internal_note or "")
+            await conn.execute(
+                "INSERT INTO support.messages (ticket_id, direction, channel, author, body) "
+                "VALUES (%s, 'internal', 'console', 'copilot', %s)", [state.ticket_id, note.strip()])
+            await conn.execute("UPDATE support.issues SET status = 'auto_resolved', route = 'auto' "
+                               "WHERE id = %s", [issue.id])
+            await conn.execute(
+                "UPDATE support.tickets SET status = 'resolved', resolution_kind = 'auto', "
+                "resolved_at = now(), updated_at = now() WHERE id = %s", [state.ticket_id])
+            await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="respond",
+                               event_type="replied", payload={"message_id": message_id,
+                                                              "draft_id": draft_id,
+                                                              "channel": ticket.get("channel")})
+            await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="respond",
+                               event_type="resolved", payload={
+                                   "resolution_kind": "auto",
+                                   "actions": [a.model_dump() for a in state.actions]})
+        return {"outcome": "resolved", "route": ["respond"]}
+
+    # Drafts and escalation ------------------------------------------------------------------
+
+    async def _store_draft(self, conn: AsyncConnection, state: CaseState, *, status: str,
+                           actor: str) -> int:
         assert state.draft is not None and state.grounding is not None
         issue = state.issues[0]
         versions = {e.chunk_id: e.document_version for e in state.evidence}
+        cur = await conn.execute(
+            "INSERT INTO support.drafts (ticket_id, issue_id, run_id, body, internal_note, "
+            "citations, grounding, model, prompt_version, status) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            [state.ticket_id, issue.id, state.run_id, state.draft.reply,
+             state.draft.internal_note, state.grounding.citations,
+             Jsonb(state.grounding.model_dump()), state.draft_model,
+             self.d.prompts["resolution"].version, status])
+        draft_id = (await cur.fetchone())["id"]
+        await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id=actor,
+                           event_type="drafted", payload={
+                               "draft_id": draft_id, "issue_id": issue.id, "status": status,
+                               "citations": state.grounding.citations,
+                               "document_versions": {c: versions[c][:12]
+                                                     for c in state.grounding.citations if c in versions},
+                               "proposal_ids": [p.id for p in state.proposals],
+                               "model": state.draft_model,
+                               "prompt_version": self.d.prompts["resolution"].version})
+        return draft_id
+
+    async def save_draft(self, state: CaseState) -> dict:
+        """A grounded reply that is not sent automatically: it waits for a person."""
+        issue = state.issues[0]
         async with self.d.pool.connection() as conn, conn.transaction():
-            cur = await conn.execute(
-                "INSERT INTO support.drafts (ticket_id, issue_id, run_id, body, internal_note, "
-                "citations, grounding, model, prompt_version) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                [state.ticket_id, issue.id, state.run_id, state.draft.reply,
-                 state.draft.internal_note, state.grounding.citations,
-                 Jsonb(state.grounding.model_dump()), state.draft_model,
-                 self.d.prompts["resolution"].version])
-            draft_id = (await cur.fetchone())["id"]
+            await self._store_draft(conn, state, status="draft", actor="save_draft")
             await conn.execute("UPDATE support.issues SET status = 'draft_ready', route = 'draft' "
                                "WHERE id = %s", [issue.id])
             await conn.execute("UPDATE support.tickets SET status = 'draft_ready', updated_at = now() "
                                "WHERE id = %s", [state.ticket_id])
-            await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="save_draft",
-                               event_type="drafted", payload={
-                                   "draft_id": draft_id, "issue_id": issue.id,
-                                   "citations": state.grounding.citations,
-                                   "document_versions": {c: versions[c][:12]
-                                                         for c in state.grounding.citations
-                                                         if c in versions},
-                                   "model": state.draft_model,
-                                   "prompt_version": self.d.prompts["resolution"].version})
         return {"outcome": "draft_ready", "route": ["save_draft"]}
 
     async def escalate(self, state: CaseState) -> dict:
@@ -341,8 +496,20 @@ class CaseNodes:
             found.append("Evidence: " + ", ".join(e.chunk_id for e in state.evidence))
         if state.grounding and not state.grounding.passed:
             found.append("Grounding problems: " + "; ".join(state.grounding.reasons[:5]))
+        for p in state.proposals:
+            found.append(f"Proposal {p.action_type} {json.dumps(p.params)}: {p.outcome}"
+                         + (f" ({p.required_role})" if p.required_role else "")
+                         + f" because {'; '.join(p.reasons)}")
+        for a in state.actions:
+            found.append(f"Action {a.action_type}: {a.status}" + (f" ({a.error})" if a.error else ""))
+        keep_draft = (state.draft is not None and state.grounding is not None and state.grounding.passed
+                      and not state.draft.cannot_answer)
+        if keep_draft:
+            found.append("A grounded draft reply is attached for review.")
 
         async with self.d.pool.connection() as conn, conn.transaction():
+            if keep_draft:
+                await self._store_draft(conn, state, status="draft", actor="escalate")
             if esc.code == "security":
                 due = self.d.sla.due_at(ticket.get("tier", "unknown"), "urgent", ticket["created_at"])
                 await conn.execute(
@@ -364,3 +531,8 @@ class CaseNodes:
                                    "queue": esc.queue, "code": esc.code, "reason": esc.reason,
                                    "from_node": esc.node, "run_id": state.run_id})
         return {"outcome": "escalated", "route": ["escalate"]}
+
+
+# Which team handles a refused or failed action of each type.
+_ACTION_QUEUE = {"refund_duplicate": "billing", "issue_credit": "billing", "change_plan": "billing",
+                 "restore_access": "support", "reset_mfa": "support", "create_incident": "incidents"}

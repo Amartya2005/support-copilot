@@ -2,24 +2,12 @@
 
 from __future__ import annotations
 
-import httpx
 import pytest
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from copilot.adapters import build_adapters
-from copilot.db import open_pool
-from copilot.graph.deps import Deps, load_prompts
-from copilot.graph.runner import CaseRunner
-from copilot.intake.sla import SlaPolicy
 from copilot.llm.backends import ModelUnavailable
-from copilot.llm.config import ModelsConfig, RoutingConfig
-from copilot.llm.structured import StructuredLLM
 from copilot.mock_systems.faults import FaultConfig
 from tests.conftest import unique_email
 from tests.fakes import (
-    HashEmbedder,
-    OverlapReranker,
-    ScriptedChat,
     duplicate_charge_reply,
     invented_amount_reply,
     triage_json,
@@ -29,31 +17,6 @@ TRIAGE, FALLBACK, RESOLUTION = "qwen3.5:4b", "qwen3.5:9b", "qwen3.5:9b"
 MAYA = "maya.okafor@northwind.example"
 DUPLICATE_TEXT = "I was charged twice for this month's invoice, please refund the duplicate charge"
 DUPLICATE_QUERY = "duplicate charge charged twice refund invoice"
-
-
-@pytest.fixture
-async def chat() -> ScriptedChat:
-    return ScriptedChat()
-
-
-@pytest.fixture
-async def runner(settings, systems, kb, chat):
-    systems_app, _ = systems
-    deps = Deps(
-        settings=settings,
-        pool=await open_pool(settings.database_url),
-        adapters=build_adapters(settings, transport=httpx.ASGITransport(app=systems_app),
-                                backoff_multiplier=0),
-        llm=StructuredLLM(chat, ModelsConfig.from_file(settings.models_config_path)),
-        embedder=HashEmbedder(),
-        reranker=OverlapReranker(),
-        routing=RoutingConfig.from_file(settings.routing_config_path),
-        sla=SlaPolicy.from_file(settings.sla_config_path),
-        prompts=load_prompts(settings.prompts_dir),
-    )
-    async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
-        yield CaseRunner(deps, saver)
-    await deps.aclose()
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +54,7 @@ async def test_duplicate_charge_gets_a_grounded_draft(api, runner, chat, app_con
 
     assert result["outcome"] == "draft_ready", result
     assert result["route"] == ["load_case", "triage", "customer_context", "retrieve", "resolve",
-                               "grounding_check", "save_draft"]
+                               "grounding_check", "policy_check", "save_draft"]
     t = ticket(app_conn, tid)
     assert t["status"] == "draft_ready"
 
@@ -99,7 +62,7 @@ async def test_duplicate_charge_gets_a_grounded_draft(api, runner, chat, app_con
     assert "ctx:billing" in draft["citations"]
     assert any(c.startswith("policies/refund-policy") for c in draft["citations"])
     assert draft["grounding"]["passed"] is True
-    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v1"
+    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v2"
 
     kinds = [e["event_type"] for e in events(app_conn, tid)]
     assert kinds == ["received", "classified", "context_fetched", "retrieved",

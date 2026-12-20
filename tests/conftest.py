@@ -139,3 +139,86 @@ async def kb(settings: Settings):
 
 def unique_email(prefix: str = "user") -> str:
     return f"{prefix}.{uuid.uuid4().hex[:10]}@nowhere.example"
+
+
+@pytest.fixture(scope="session")
+def opa_url() -> Iterator[str]:
+    """A real OPA server loaded with the repository's policies (skipped without the binary)."""
+    import shutil
+    import socket
+    import subprocess
+    import time
+
+    from copilot.config import PROJECT_ROOT
+
+    binary = shutil.which("opa")
+    if not binary:
+        pytest.skip("opa binary not on PATH")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([binary, "run", "--server", "--addr", f"127.0.0.1:{port}",
+                             "--log-level", "error", str(PROJECT_ROOT / "policies")],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                if httpx.get(f"{url}/health", timeout=0.5).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("OPA did not start")
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(5)
+
+
+@pytest.fixture
+async def policy(opa_url, settings):
+    from copilot.policy.client import PolicyClient, policy_version
+
+    async with httpx.AsyncClient() as http:
+        yield PolicyClient(http, opa_url, version=policy_version(settings.policy_dir), backoff=0)
+
+
+@pytest.fixture
+async def chat():
+    from tests.fakes import ScriptedChat
+    return ScriptedChat()
+
+
+@pytest.fixture
+async def runner(settings, systems, kb, chat, policy):
+    """The case graph with real Postgres, simulated systems and OPA, and scripted models."""
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    from copilot.adapters import build_adapters
+    from copilot.db import open_pool
+    from copilot.graph.deps import Deps, load_prompts
+    from copilot.graph.runner import CaseRunner
+    from copilot.intake.sla import SlaPolicy
+    from copilot.llm.config import ModelsConfig, RoutingConfig
+    from copilot.llm.structured import StructuredLLM
+    from tests.fakes import HashEmbedder, OverlapReranker
+
+    systems_app, _ = systems
+    deps = Deps(
+        settings=settings,
+        pool=await open_pool(settings.database_url),
+        adapters=build_adapters(settings, transport=httpx.ASGITransport(app=systems_app),
+                                backoff_multiplier=0),
+        llm=StructuredLLM(chat, ModelsConfig.from_file(settings.models_config_path)),
+        embedder=HashEmbedder(),
+        reranker=OverlapReranker(),
+        routing=RoutingConfig.from_file(settings.routing_config_path),
+        sla=SlaPolicy.from_file(settings.sla_config_path),
+        prompts=load_prompts(settings.prompts_dir),
+        policy=policy,
+    )
+    async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
+        yield CaseRunner(deps, saver)
+    await deps.aclose()

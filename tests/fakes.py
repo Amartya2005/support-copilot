@@ -120,3 +120,69 @@ def invented_amount_reply(messages: list[dict]) -> str:
         "reply": "Thanks for getting in touch. We will refund $5,000.00 to your card today "
                  f"[{ids[0]}] [ctx:billing].",
         "internal_note": "", "cannot_answer": False})
+
+
+def _extra_charge(ctx: dict) -> tuple[dict, dict]:
+    invoice = next(i for i in ctx["billing"]["invoices"]
+                   if len([c for c in i["charges"] if c["status"] == "succeeded"]) > 1)
+    succeeded = [c for c in invoice["charges"] if c["status"] == "succeeded"]
+    return invoice, succeeded[-1]
+
+
+def refund_reply(*, amount_cents: int | None = None, charge: str | None = None,
+                 evidence: list[str] | None = None, extra: list[dict] | None = None):
+    """A reply proposing a refund of the extra charge, written as done. Overrides let a test
+    plant a wrong amount, a wrong charge or uncited evidence."""
+    def respond(messages: list[dict]) -> str:
+        ctx = json.loads(section(messages[-1]["content"], "customer_context"))
+        ids = evidence_ids(messages)
+        policy = next((i for i in ids if i.startswith("policies/refund-policy")), ids[0])
+        invoice, extra_charge = _extra_charge(ctx)
+        return json.dumps({
+            "reply": f"Thanks for getting in touch. Invoice {invoice['invoice']} was charged twice, "
+                     f"{extra_charge['amount']} each time [ctx:billing]. Duplicate charges are refunded "
+                     f"in full [{policy}]. I have refunded the duplicate charge of "
+                     f"{extra_charge['amount']} [ctx:billing].",
+            "internal_note": "Duplicate charge confirmed in billing; refund proposed.",
+            "cannot_answer": False,
+            "proposals": [{
+                "type": "refund_duplicate", "invoice_id": invoice["invoice"],
+                "charge_id": charge or extra_charge["charge"],
+                "amount_cents": amount_cents or extra_charge["amount_cents"],
+                "evidence_ids": evidence if evidence is not None else [policy],
+                "rationale": "The invoice shows two successful charges for the same amount."},
+                *(extra or [])],
+        })
+    return respond
+
+
+def restore_reply(workspace_id: str):
+    def respond(messages: list[dict]) -> str:
+        ids = evidence_ids(messages)
+        cite = next((i for i in ids if i.startswith("access/restore-access")), ids[0])
+        policy = next((i for i in ids if i.startswith("policies/access-policy")), cite)
+        return json.dumps({
+            "reply": f"Thanks for getting in touch. Workspace {workspace_id} was on hold "
+                     f"[ctx:entitlements]. I have restored access to it [{cite}].",
+            "internal_note": "Workspace held; restore proposed.",
+            "cannot_answer": False,
+            "proposals": [{"type": "restore_access", "workspace_id": workspace_id,
+                           "evidence_ids": sorted({cite, policy}),
+                           "rationale": "The workspace is suspended on a billing hold."}],
+        })
+    return respond
+
+
+def mfa_reply(user_email: str):
+    def respond(messages: list[dict]) -> str:
+        ids = evidence_ids(messages)
+        cite = next((i for i in ids if i.startswith("access/mfa-reset")), ids[0])
+        return json.dumps({
+            "reply": f"Thanks for getting in touch. Support can reset multi-factor authentication "
+                     f"for a locked account [{cite}]. I have reset it for {user_email} [ctx:entitlements].",
+            "internal_note": "User locked out by MFA.",
+            "cannot_answer": False,
+            "proposals": [{"type": "reset_mfa", "user_email": user_email, "evidence_ids": [cite],
+                           "rationale": "The user is locked out and the requester administers the account."}],
+        })
+    return respond

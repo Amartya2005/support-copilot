@@ -336,6 +336,14 @@ def _entitlements_router() -> APIRouter:
             "SELECT * FROM entitlements.workspaces WHERE customer_id = %s ORDER BY id",
             [customer_id])
 
+    @router.get("/customers/{customer_id}/users")
+    async def list_users(customer_id: str, request: Request) -> list[dict]:
+        return await _fetch_all(
+            request,
+            "SELECT u.* FROM entitlements.users u JOIN entitlements.workspaces w "
+            "ON w.id = u.workspace_id WHERE w.customer_id = %s ORDER BY u.email",
+            [customer_id])
+
     @router.post("/workspaces/{workspace_id}/restore")
     async def restore_workspace(workspace_id: str, key: IdempotencyKey,
                                 request: Request) -> JSONResponse:
@@ -355,7 +363,7 @@ def _entitlements_router() -> APIRouter:
     async def reset_mfa(email: str, key: IdempotencyKey, request: Request) -> JSONResponse:
         async def write(conn: AsyncConnection) -> tuple[int, Any]:
             cur = await conn.execute(
-                "UPDATE entitlements.users SET mfa_reset_at = now() "
+                "UPDATE entitlements.users SET mfa_reset_at = now(), status = 'active' "
                 "WHERE lower(email) = lower(%s) RETURNING *", [email])
             row = await cur.fetchone()
             if row is None:

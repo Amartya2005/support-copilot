@@ -19,7 +19,7 @@ from copilot.graph.state import CaseState
 
 log = logging.getLogger(__name__)
 
-GRAPH_VERSION = "m2.1"
+GRAPH_VERSION = "m3.1"
 # A person owns these tickets now, or they are finished: the copilot does not touch them.
 SKIP_STATUSES = {"escalated", "awaiting_approval", "resolved", "closed"}
 

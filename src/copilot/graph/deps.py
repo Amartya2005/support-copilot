@@ -9,6 +9,7 @@ from string import Template
 import httpx
 from psycopg_pool import AsyncConnectionPool
 
+from copilot.actions.executor import Executor
 from copilot.adapters import Adapters, build_adapters
 from copilot.config import Settings
 from copilot.db import open_pool
@@ -25,8 +26,9 @@ from copilot.llm.backends import (
 )
 from copilot.llm.config import ModelsConfig, RoutingConfig
 from copilot.llm.structured import StructuredLLM
+from copilot.policy.client import PolicyClient, policy_version
 
-PROMPT_VERSIONS = {"triage": "triage.v1", "resolution": "resolution.v1"}
+PROMPT_VERSIONS = {"triage": "triage.v1", "resolution": "resolution.v2"}
 
 
 @dataclass
@@ -54,7 +56,12 @@ class Deps:
     routing: RoutingConfig
     sla: SlaPolicy
     prompts: dict[str, Prompt]
+    policy: PolicyClient
     http: httpx.AsyncClient | None = None
+
+    @property
+    def executor(self) -> Executor:
+        return Executor(self.pool, self.adapters)
 
     async def aclose(self) -> None:
         await self.adapters.aclose()
@@ -90,5 +97,6 @@ async def build_deps(settings: Settings) -> Deps:
         routing=RoutingConfig.from_file(settings.routing_config_path),
         sla=SlaPolicy.from_file(settings.sla_config_path),
         prompts=load_prompts(settings.prompts_dir),
+        policy=PolicyClient(http, settings.opa_url, version=policy_version(settings.policy_dir)),
         http=http,
     )

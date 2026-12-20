@@ -71,13 +71,19 @@ async def process_ticket(context: JobContext, ticket_id: int) -> dict:
 @app.periodic(cron="17 3 * * *", periodic_id="nightly_audit_check")
 @app.task(name="verify_audit_chains", queue="maintenance", queueing_lock="verify_audit_chains")
 async def verify_audit_chains(timestamp: int) -> dict:
-    """Nightly: re-walk every audit hash chain and record the result as a system event."""
+    """Nightly: re-walk every audit hash chain, look for actions without a matching
+    authorisation, and record the result as a system event."""
+    from copilot.actions.executor import unauthorised_actions
+
     async with await _connect() as conn, conn.transaction():
         result = await audit.verify_all_chains(conn)
+        result["unauthorised_actions"] = [a["id"] for a in await unauthorised_actions(conn)]
+        result["ok"] = result["ok"] and not result["unauthorised_actions"]
         await audit.record(conn, ticket_id=None, actor_type="system", actor_id="audit-verifier",
                            event_type="integrity_checked", payload=result)
     if result["ok"]:
         log.info("audit chains intact (%s checked)", result["chains_checked"])
     else:
-        log.error("AUDIT CHAIN BROKEN: %s", result["broken"])
+        log.error("INTEGRITY CHECK FAILED: broken chains %s, unauthorised actions %s",
+                  result["broken"], result["unauthorised_actions"])
     return result

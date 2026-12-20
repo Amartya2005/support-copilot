@@ -45,9 +45,18 @@ class GroundingConfig(BaseModel):
     max_attempts: int = 2
 
 
+class AutoResolutionConfig(BaseModel):
+    # Run actions policy allows and send the reply with no person involved.
+    enabled: bool = True
+    # Also send replies that propose no action (pure questions). Off until the grounding and
+    # routing thresholds are tuned on the evaluation set: such drafts wait for review.
+    informational_replies: bool = False
+
+
 class RoutingConfig(BaseModel):
     confidence: ConfidenceConfig = ConfidenceConfig()
     grounding: GroundingConfig = GroundingConfig()
+    auto_resolution: AutoResolutionConfig = AutoResolutionConfig()
     categories: dict[str, CategoryRule]
 
     @classmethod

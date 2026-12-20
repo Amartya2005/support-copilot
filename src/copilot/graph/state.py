@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from copilot.actions.types import ActionProposal
 from copilot.kb.search import Evidence
 
 Category = Literal["billing_dispute", "access_problem", "account_change", "product_error",
@@ -42,6 +43,8 @@ class DraftOutput(BaseModel):
     internal_note: str = Field(default="", max_length=2000)
     cannot_answer: bool = False
     cannot_answer_reason: str | None = Field(default=None, max_length=500)
+    # Typed actions only, from the fixed list. Each is checked by policy before anything runs.
+    proposals: list[ActionProposal] = Field(default_factory=list, max_length=3)
 
 
 # Graph state -----------------------------------------------------------------------------
@@ -83,6 +86,28 @@ class Escalation(BaseModel):
     node: str
 
 
+class ProposalRecord(BaseModel):
+    """A stored proposal and what policy said about it."""
+    id: int
+    position: int
+    action_type: str
+    params: dict[str, Any]
+    payload_hash: str
+    decision_id: int
+    outcome: Literal["allow", "needs_approval", "deny"]
+    required_role: str | None
+    reasons: list[str]
+
+
+class ActionRecord(BaseModel):
+    proposal_id: int
+    action_id: int
+    action_type: str
+    status: Literal["succeeded", "already_done", "failed"]
+    error: str | None = None
+    replayed: bool = False
+
+
 class CaseState(BaseModel):
     ticket_id: int
     run_id: int
@@ -97,6 +122,8 @@ class CaseState(BaseModel):
     draft_model: str | None = None
     grounding: Grounding | None = None
     grounding_attempts: int = 0
+    proposals: list[ProposalRecord] = Field(default_factory=list)
+    actions: list[ActionRecord] = Field(default_factory=list)
     escalation: Escalation | None = None
-    outcome: Literal["draft_ready", "escalated"] | None = None
+    outcome: Literal["draft_ready", "escalated", "resolved"] | None = None
     route: Annotated[list[str], operator.add] = Field(default_factory=list)

@@ -41,7 +41,12 @@ def _verify_audit(_: argparse.Namespace) -> int:
         async with await psycopg.AsyncConnection.connect(
             get_settings().database_url, row_factory=dict_row
         ) as conn:
-            return await verify_all_chains(conn)
+            from copilot.actions.executor import unauthorised_actions
+
+            result = await verify_all_chains(conn)
+            result["unauthorised_actions"] = await unauthorised_actions(conn)
+            result["ok"] = result["ok"] and not result["unauthorised_actions"]
+            return result
 
     result = asyncio.run(run())
     print(json.dumps(result, indent=2, default=str))
@@ -108,8 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     run_ticket.add_argument("ticket_id", type=int)
     run_ticket.set_defaults(fn=_run_ticket)
 
-    sub.add_parser("verify-audit", help="re-walk every audit hash chain").set_defaults(
-        fn=_verify_audit)
+    sub.add_parser(
+        "verify-audit", help="re-walk every audit hash chain and check every action was authorised"
+    ).set_defaults(fn=_verify_audit)
 
     args = parser.parse_args(argv)
     return args.fn(args)

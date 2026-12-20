@@ -9,6 +9,14 @@ from pydantic import BaseModel
 from copilot.adapters.base import HttpAdapter
 
 
+class CrmContact(BaseModel):
+    id: str
+    customer_id: str
+    email: str
+    name: str
+    role: str
+
+
 class CrmCustomer(BaseModel):
     id: str
     name: str
@@ -17,14 +25,8 @@ class CrmCustomer(BaseModel):
     country: str | None = None
     preferred_language: str | None = None
     created_at: datetime
-
-
-class CrmContact(BaseModel):
-    id: str
-    customer_id: str
-    email: str
-    name: str
-    role: str
+    # Present when the customer is fetched by id (who may ask for what: owner, billing ...).
+    contacts: list[CrmContact] = []
 
 
 class ContactLookup(BaseModel):

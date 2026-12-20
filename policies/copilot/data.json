@@ -1,0 +1,31 @@
+{
+  "limits": {
+    "auto_refund_max_cents": 50000,
+    "refund_lookback_days": 90,
+    "min_account_age_days": 7,
+    "auto_credit_max_cents": 5000
+  },
+  "action_types": ["refund_duplicate", "issue_credit", "restore_access", "reset_mfa",
+              "create_incident", "change_plan"],
+  "automatic": ["refund_duplicate", "issue_credit", "restore_access", "change_plan"],
+  "account_actions": ["refund_duplicate", "issue_credit", "restore_access", "reset_mfa",
+                      "change_plan"],
+  "category_actions": {
+    "billing_dispute": ["refund_duplicate", "issue_credit"],
+    "access_problem": ["restore_access", "reset_mfa"],
+    "account_change": ["change_plan"],
+    "urgent_incident": ["create_incident", "issue_credit"],
+    "product_error": ["create_incident"],
+    "general_question": [],
+    "security": []
+  },
+  "approver_for": {
+    "refund_duplicate": "billing_approver",
+    "issue_credit": "billing_approver",
+    "restore_access": "support_lead",
+    "reset_mfa": "support_lead",
+    "change_plan": "account_manager",
+    "create_incident": "incident_manager"
+  },
+  "approver_rank": ["support_lead", "incident_manager", "billing_approver", "account_manager"]
+}

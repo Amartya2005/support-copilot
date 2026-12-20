@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     knowledge_dir: Path = PROJECT_ROOT / "knowledge"
     triage_examples_path: Path = PROJECT_ROOT / "data" / "triage_examples.jsonl"
 
+    # Policy (milestone 3): Open Policy Agent, loaded with the files in policy_dir.
+    opa_url: str = "http://localhost:8181"
+    policy_dir: Path = PROJECT_ROOT / "policies" / "copilot"
+
     # Worker.
     worker_queue: str = "tickets"
 
