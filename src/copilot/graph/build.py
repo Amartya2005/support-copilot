@@ -23,11 +23,16 @@ a node while runs may be waiting on it (see the design's LangGraph caution).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
+from copilot import tracing
 from copilot.graph.nodes import CaseNodes
 from copilot.graph.state import CaseState, IssueOut, IssueWork
 from copilot.llm.config import AutoResolutionConfig
@@ -36,6 +41,64 @@ NODES = ("load_case", "triage", "customer_context", "join_issues", "policy_check
          "request_approval", "await_approval", "review_approvals", "execute", "respond",
          "save_draft", "escalate")
 ISSUE_NODES = ("retrieve", "resolve", "grounding_check", "issue_done")
+
+
+log = logging.getLogger(__name__)
+
+
+def instrumented(name: str, fn: Callable[[Any], Awaitable[dict]], nodes: CaseNodes):
+    """A node wrapped in a trace span and timed into support.node_timings (the "time per
+    stage" metric). A pause for approval is recorded as 'paused', not as an error."""
+    async def node(state: Any) -> dict:
+        issue = getattr(state, "issue", None)
+        issue_id = getattr(issue, "id", None)
+        started = time.time()
+        t0 = time.monotonic()
+        status = "ok"
+        try:
+            async with tracing.tracer().span(name, issue_id=issue_id) as span:
+                result = await fn(state)
+                if span is not None:
+                    span.output = _span_output(result)
+            return result
+        except GraphInterrupt:
+            status = "paused"
+            raise
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            await _record_timing(nodes, state, name, issue_id, started,
+                                 int((time.monotonic() - t0) * 1000), status)
+    node.__name__ = name
+    node.__qualname__ = name
+    return node
+
+
+def _span_output(result: Any) -> Any:
+    """What a node decided, in brief: the full update holds evidence and drafts, which have
+    their own spans and generations."""
+    if not isinstance(result, dict):
+        return None
+    out: dict[str, Any] = {"updated": sorted(result)}
+    esc = result.get("escalation")
+    if esc is not None:
+        out["escalation"] = {"queue": esc.queue, "code": esc.code}
+    if result.get("outcome"):
+        out["outcome"] = result["outcome"]
+    return out
+
+
+async def _record_timing(nodes: CaseNodes, state: Any, name: str, issue_id: int | None,
+                         started: float, duration_ms: int, status: str) -> None:
+    try:
+        async with nodes.d.pool.connection() as conn:
+            await conn.execute(
+                "INSERT INTO support.node_timings (run_id, ticket_id, node, issue_id, started_at, "
+                "duration_ms, status) VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s)",
+                [state.run_id, state.ticket_id, name, issue_id, started, duration_ms, status])
+    except Exception:  # noqa: BLE001 - a metric must never fail the case
+        log.warning("could not record the timing of %s", name, exc_info=True)
 
 
 def _unless_escalated(next_node: str) -> Callable[[CaseState], str]:
@@ -111,7 +174,7 @@ def build_issue_graph(nodes: CaseNodes):
     the case's, so a crash mid-branch resumes inside the branch."""
     g = StateGraph(IssueWork, output_schema=IssueOut)
     for name in ISSUE_NODES:
-        g.add_node(name, getattr(nodes, name))
+        g.add_node(name, instrumented(name, getattr(nodes, name), nodes))
     g.add_edge(START, "retrieve")
     g.add_conditional_edges("retrieve", _in_issue("resolve"), ["resolve", "issue_done"])
     g.add_conditional_edges("resolve", _in_issue("grounding_check"), ["grounding_check", "issue_done"])
@@ -123,7 +186,7 @@ def build_issue_graph(nodes: CaseNodes):
 def build_graph(nodes: CaseNodes, checkpointer=None):
     g = StateGraph(CaseState)
     for name in NODES:
-        g.add_node(name, getattr(nodes, name))
+        g.add_node(name, instrumented(name, getattr(nodes, name), nodes))
     g.add_node("work_issue", build_issue_graph(nodes))
     g.add_edge(START, "load_case")
     g.add_edge("load_case", "triage")

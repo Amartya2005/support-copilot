@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from copilot import tracing
 from copilot.llm.backends import ChatBackend, Completion
 from copilot.llm.config import ModelsConfig, RoleConfig
 
@@ -28,6 +30,9 @@ class CallRecord:
     input_tokens: int | None
     output_tokens: int | None
     duration_ms: int
+    compute_ms: int | None = None   # model server's compute time; wall time if unreported
+    gpu_cost_usd: float = 0.0       # notional: compute time at the reference GPU price
+    api_cost_usd: float = 0.0       # what a hosted API would charge for the same tokens
 
 
 class StructuredOutputFailed(Exception):
@@ -80,9 +85,13 @@ class StructuredLLM:
         return self._config.roles[name]
 
     async def call[T: BaseModel](
-        self, role: str, messages: list[dict[str, str]], output: type[T]
+        self, role: str, messages: list[dict[str, str]], output: type[T], *,
+        prompt_version: str | None = None,
     ) -> StructuredResult[T]:
+        """Each attempt is traced as a generation, with the prompt version, under the current
+        span (the graph node), and priced at the reference prices in models.yaml."""
         cfg = self.role(role)
+        pricing = self._config.pricing
         schema = json_schema(output)
         calls: list[CallRecord] = []
         errors: list[str] = []
@@ -93,13 +102,20 @@ class StructuredLLM:
         for model, kind in models:
             convo = list(messages)
             for attempt_kind in (kind, f"{kind}_repair" if kind == "fallback" else "repair"):
+                start_ns = time.time_ns()
                 completion = await self._backend.complete(
                     model=model, messages=convo, schema=schema, temperature=cfg.temperature,
                     think=cfg.think, max_tokens=cfg.max_tokens)
                 value, error = _parse(completion, output)
-                calls.append(CallRecord(model, attempt_kind, value is not None, error,
-                                        completion.input_tokens, completion.output_tokens,
-                                        completion.duration_ms))
+                compute_ms = completion.compute_ms if completion.compute_ms is not None \
+                    else completion.duration_ms
+                record = CallRecord(
+                    model, attempt_kind, value is not None, error, completion.input_tokens,
+                    completion.output_tokens, completion.duration_ms, compute_ms,
+                    pricing.gpu_cost(compute_ms),
+                    pricing.api_cost(model, completion.input_tokens, completion.output_tokens))
+                calls.append(record)
+                _trace_call(role, record, convo, completion, start_ns, cfg, prompt_version)
                 if value is not None:
                     return StructuredResult(value=value, model=model, calls=calls)
                 errors.append(f"{model}: {error}")
@@ -110,6 +126,28 @@ class StructuredLLM:
                           "That output failed validation:\n" + error +
                           "\nReturn the corrected JSON object only."}]
         raise StructuredOutputFailed(role, errors, calls) from None
+
+
+def _trace_call(role: str, record: CallRecord, messages: list[dict[str, str]],
+                completion: Completion, start_ns: int, cfg: RoleConfig,
+                prompt_version: str | None) -> None:
+    usage = {k: v for k, v in (("input", record.input_tokens), ("output", record.output_tokens))
+             if v is not None}
+    if usage:
+        usage["total"] = sum(usage.values())
+    tracing.tracer().generation(
+        f"{role}.{record.kind}", model=record.model, start_ns=start_ns,
+        end_ns=start_ns + record.duration_ms * 1_000_000, input=messages, output=completion.text,
+        usage=usage or None,
+        # Langfuse's cost is the notional GPU cost; the hosted-API comparison is metadata.
+        cost={"total": record.gpu_cost_usd},
+        model_parameters={"temperature": cfg.temperature, "think": cfg.think,
+                          "max_tokens": cfg.max_tokens},
+        prompt_name=prompt_version.rsplit(".v", 1)[0] if prompt_version else None,
+        prompt_version=prompt_version,
+        level=None if record.ok else "WARNING", status_message=record.error,
+        attempt_kind=record.kind, compute_ms=record.compute_ms,
+        api_cost_usd=record.api_cost_usd, prompt=prompt_version)
 
 
 def _parse[T: BaseModel](completion: Completion, output: type[T]) -> tuple[T | None, str | None]:

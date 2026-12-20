@@ -13,6 +13,9 @@ On the outbound queue (milestone 5): deliver_message sends one reply and retries
 handing the ticket to a person when the retries run out; sla_check records SLA warnings and
 breaches; run_follow_up closes quiet tickets and re-checks fixes. poll_inbox reads the
 support mailbox (Mailpit or IMAP) every minute.
+
+Milestone 6: every case run is traced to Langfuse when LANGFUSE_HOST and its keys are set,
+and log records are masked (emails, phone and card numbers, IBANs, IP addresses).
 """
 
 from __future__ import annotations
@@ -41,8 +44,25 @@ _shared: dict = {}
 _shared_lock = asyncio.Lock()
 
 
+_observed = False
+
+
+def _observe() -> None:
+    """Once per worker process: mask personal data in logs, and trace to Langfuse when it is
+    configured. Spans go out in the background; each case run flushes its own at the end."""
+    global _observed
+    if not _observed:
+        from copilot import tracing
+        from copilot.masking import install_log_masking
+
+        install_log_masking()
+        tracing.install(tracing.from_settings(get_settings()))
+        _observed = True
+
+
 async def _resources() -> dict:
     """A pool, the adapters and the mailer for the jobs outside the case graph, built once."""
+    _observe()
     async with _shared_lock:
         if not _shared:
             from copilot.adapters import build_adapters
@@ -62,6 +82,7 @@ async def _connect() -> psycopg.AsyncConnection:
 async def get_runner():
     """The case runner, built once per worker process."""
     global _runner
+    _observe()
     async with _runner_lock:
         if _runner is None:
             from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver

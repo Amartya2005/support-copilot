@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+/* Design tokens, shadcn-style: components use the role names, the values swap for dark mode.
+   Chart colors are the validated reference palette (blue first; status colors reserved). */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-accent: var(--accent);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+}
+
+:root {
+  color-scheme: light;
+  --background: #f7f7f8;
+  --foreground: #191919;
+  --card: #ffffff;
+  --muted: #f0f0f1;
+  --muted-foreground: #666666;
+  --border: #e3e3e6;
+  --primary: #1b64be;
+  --primary-foreground: #ffffff;
+  --accent: #eef5fe;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  /* charts */
+  --chart-surface: #ffffff;
+  --chart-text: #191919;
+  --chart-text-secondary: #666666;
+  --chart-grid: #ececec;
+  --series-1: #257de0;
+  --series-2: #f47230;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --background: #111111;
+    --foreground: #efefef;
+    --card: #191919;
+    --muted: #222222;
+    --muted-foreground: #9c9c9c;
+    --border: #2e2e2e;
+    --primary: #338ced;
+    --primary-foreground: #0b0b0b;
+    --accent: #1c2a3a;
+    --chart-surface: #191919;
+    --chart-text: #efefef;
+    --chart-text-secondary: #9c9c9c;
+    --chart-grid: #2a2a2a;
+    --series-1: #338ced;
+    --series-2: #e76624;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular { font-variant-numeric: tabular-nums; }

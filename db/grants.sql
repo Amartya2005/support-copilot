@@ -22,3 +22,7 @@ GRANT EXECUTE ON FUNCTION audit.verify_chain(text), audit.event_hash(text, text,
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO copilot_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO copilot_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO copilot_app;
+
+-- Milestone 6: the dashboard's metric views, read-only.
+GRANT USAGE ON SCHEMA metrics TO copilot_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA metrics TO copilot_app;

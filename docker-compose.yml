@@ -1,8 +1,10 @@
 # The whole stack on one machine: `docker compose up -d`.
 #
-# Profiles: services without a profile are "core". The observability profile (Langfuse,
-# ClickHouse, Valkey, MinIO) arrives with milestone 6 and stays optional, so a small
-# machine can leave it off. Ports bind to localhost only: milestone 1 has no auth.
+# Profiles: services without a profile are "core". The observability profile (Langfuse and
+# what it needs: ClickHouse, Valkey, MinIO) is optional, so a small machine can leave it off:
+#   docker compose --profile observability up -d
+# then set LANGFUSE_HOST and the keys in .env (see .env.example) and restart api and worker.
+# Ports bind to localhost only.
 
 name: support-copilot
 
@@ -23,6 +25,12 @@ x-app: &app
     INBOUND_EMAIL: ${INBOUND_EMAIL:-mailpit}
     MAILPIT_URL: http://mailpit:8025
     JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (see .env.example)}
+    # Tracing (milestone 6): off unless LANGFUSE_HOST is set, e.g. http://langfuse-web:3000.
+    LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+    LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+    LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+    LANGFUSE_PUBLIC_URL: ${LANGFUSE_PUBLIC_URL:-http://localhost:3000}
+    LANGFUSE_PROJECT_ID: ${LANGFUSE_PROJECT_ID:-support-copilot}
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -130,7 +138,158 @@ services:
       - "127.0.0.1:8025:8025"   # web inbox
       - "127.0.0.1:1025:1025"   # SMTP
 
+  # The manager console (React) on Caddy, which also proxies the API: http://localhost:8088
+  web:
+    build: ./web
+    image: support-copilot-web:dev
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8088:80"
+
+  # Observability profile -----------------------------------------------------------------
+  # Self-hosted Langfuse v4: web and worker, with ClickHouse (traces), Valkey (queue and
+  # cache), MinIO (event and media storage) and a database in the same Postgres server.
+  # The project and its API keys are created at first start from the LANGFUSE_INIT_* values.
+
+  langfuse-db:
+    image: pgvector/pgvector:pg17
+    profiles: [observability]
+    environment:
+      PGPASSWORD: ${OWNER_DB_PASSWORD:-owner}
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        psql -h postgres -U copilot_owner -d copilot -tAc
+        "SELECT 1 FROM pg_database WHERE datname = 'langfuse'" | grep -q 1
+        || psql -h postgres -U copilot_owner -d copilot -c "CREATE DATABASE langfuse"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  langfuse-worker: &langfuse
+    image: docker.langfuse.com/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4}
+    profiles: [observability]
+    restart: unless-stopped
+    depends_on: &langfuse-deps
+      langfuse-db:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment: &langfuse-env
+      DATABASE_URL: postgresql://copilot_owner:${OWNER_DB_PASSWORD:-owner}@postgres:5432/langfuse
+      SALT: ${LANGFUSE_SALT:-change-me-langfuse-salt}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
+      TELEMETRY_ENABLED: "false"
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:-miniosecret}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:-miniosecret}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://localhost:9090
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      REDIS_HOST: valkey
+      REDIS_PORT: "6379"
+      REDIS_AUTH: ${VALKEY_PASSWORD:-valkeysecret}
+    ports:
+      - "127.0.0.1:3030:3030"
+
+  langfuse-web:
+    <<: *langfuse
+    image: docker.langfuse.com/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4}
+    depends_on: *langfuse-deps
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me-nextauth-secret}
+      # Headless set-up at first start: an organisation, a project with the API keys the
+      # copilot uses, and one sign-in for the Langfuse UI.
+      LANGFUSE_INIT_ORG_ID: support-copilot
+      LANGFUSE_INIT_ORG_NAME: Support Copilot
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_PROJECT_ID:-support-copilot}
+      LANGFUSE_INIT_PROJECT_NAME: Support Copilot
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_ADMIN_EMAIL:-admin@copilot.example}
+      LANGFUSE_INIT_USER_NAME: Admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    profiles: [observability]
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse}
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    profiles: [observability]
+    restart: unless-stopped
+    entrypoint: sh
+    # The langfuse bucket is a directory that exists before the server starts.
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-miniosecret}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "127.0.0.1:9090:9000"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    profiles: [observability]
+    restart: unless-stopped
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:-valkeysecret}",
+              "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "${VALKEY_PASSWORD:-valkeysecret}", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
 volumes:
   pgdata:
   ollama:
   hfcache:
+  clickhouse-data:
+  clickhouse-logs:
+  minio-data:

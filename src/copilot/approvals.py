@@ -21,7 +21,7 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from copilot import audit
+from copilot import audit, tracing
 from copilot.actions.types import ActionProposal
 from copilot.auth import Staff
 from copilot.queue import defer_in_transaction
@@ -101,8 +101,26 @@ async def decide(conn: AsyncConnection, approval_id: int, staff: Staff, body: De
                            "action_type": approval["action_type"], "role": approval["required_role"],
                            "payload_hash": approval["payload_hash"], "edited_params": params,
                            "comment": body.comment})
+    await _score_verdict(conn, approval, staff, body)
     await enqueue_resume(conn, approval["ticket_id"], queue=queue)
     return row
+
+
+async def _score_verdict(conn: AsyncConnection, approval: dict, staff: Staff, body: DecisionIn) -> None:
+    """The verdict, as a score on the paused run's trace (when tracing is on)."""
+    t = tracing.tracer()
+    if not t.enabled:
+        return
+    cur = await conn.execute(
+        "SELECT trace_id FROM support.case_runs WHERE ticket_id = %s AND trace_id IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1", [approval["ticket_id"]])
+    run = await cur.fetchone()
+    if run is None:
+        return
+    t.score("approval_verdict", _STATUS[body.decision], data_type="CATEGORICAL",
+            trace_id=run["trace_id"], comment=body.comment,
+            metadata={"approval_id": approval["id"], "action_type": approval["action_type"],
+                      "role": approval["required_role"]})
 
 
 async def enqueue_resume(conn: AsyncConnection, ticket_id: int, *, queue: str = "tickets") -> None:

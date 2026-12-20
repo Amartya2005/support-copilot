@@ -24,6 +24,9 @@ class Completion:
     input_tokens: int | None
     output_tokens: int | None
     duration_ms: int
+    # Time the model server spent computing (prompt + generation), when it reports it; the
+    # notional GPU cost is priced on this. Wall time otherwise.
+    compute_ms: int | None = None
 
 
 class ChatBackend(Protocol):
@@ -61,6 +64,11 @@ async def _post(client: httpx.AsyncClient, url: str, payload: dict, timeout_s: f
     return response.json()
 
 
+def _ns_to_ms(*durations: int | None) -> int | None:
+    known = [d for d in durations if isinstance(d, int)]
+    return sum(known) // 1_000_000 if known else None
+
+
 class OllamaChat:
     def __init__(self, client: httpx.AsyncClient, base_url: str, timeout: float = 600.0) -> None:
         self._client, self._url, self._timeout = client, base_url.rstrip("/"), timeout
@@ -80,6 +88,7 @@ class OllamaChat:
             input_tokens=data.get("prompt_eval_count"),
             output_tokens=data.get("eval_count"),
             duration_ms=int((time.monotonic() - start) * 1000),
+            compute_ms=_ns_to_ms(data.get("prompt_eval_duration"), data.get("eval_duration")),
         )
 
 

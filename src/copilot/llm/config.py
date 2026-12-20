@@ -17,11 +17,32 @@ class RoleConfig(BaseModel):
     max_tokens: int = 2048
 
 
+class TokenPrice(BaseModel):
+    input: float = 0.0    # USD per million tokens
+    output: float = 0.0
+
+
+class Pricing(BaseModel):
+    """Reference prices for the notional cost of a model call (see models.yaml)."""
+    gpu_hour_usd: float = 0.0
+    tokens: dict[str, TokenPrice] = Field(default_factory=dict)
+
+    def gpu_cost(self, compute_ms: int | None) -> float:
+        return round((compute_ms or 0) / 3_600_000 * self.gpu_hour_usd, 8)
+
+    def api_cost(self, model: str, input_tokens: int | None, output_tokens: int | None) -> float:
+        price = self.tokens.get(model)
+        if price is None:
+            return 0.0
+        return round(((input_tokens or 0) * price.input + (output_tokens or 0) * price.output) / 1e6, 8)
+
+
 class ModelsConfig(BaseModel):
     backend: Literal["ollama", "openai"] = "ollama"
     roles: dict[str, RoleConfig]
     embeddings: dict = Field(default_factory=dict)
     reranker: dict = Field(default_factory=dict)
+    pricing: Pricing = Pricing()
 
     @classmethod
     def from_file(cls, path: Path) -> ModelsConfig:

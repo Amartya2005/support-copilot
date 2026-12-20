@@ -109,6 +109,20 @@ class Settings(BaseSettings):
     follow_up_quiet_hours: int = 72
     access_check_minutes: int = 60
 
+    # Tracing (milestone 6). With all three set, runs are traced to Langfuse; unset, tracing
+    # is off and nothing leaves the process. The keys are the project's API keys.
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    # Where people open Langfuse (for trace links in the console), if not langfuse_host.
+    langfuse_public_url: str | None = None
+    langfuse_project_id: str | None = None
+    langfuse_environment: str | None = "development"
+
+    # Console (milestone 6): the browser origins allowed to call the API, when the console is
+    # served from another origin (Vite's dev server). Behind Caddy it is the same origin.
+    console_origins: list[str] = Field(default=[])
+
 
 @lru_cache
 def get_settings() -> Settings:

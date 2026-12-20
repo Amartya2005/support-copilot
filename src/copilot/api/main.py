@@ -1,5 +1,5 @@
 """The Copilot API: intake for every channel, staff sign-in, tickets and their audit trail,
-and the approval inbox.
+the approval inbox, and the manager console (live queue, events, metrics).
 
 Intake is public (customers use it). Everything else needs a staff token from
 POST /v1/auth/token, sent as `Authorization: Bearer <token>`; approval decisions also need the
@@ -17,12 +17,14 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from copilot import approvals, audit, outbound, timers
+from copilot import __version__, approvals, audit, outbound, timers, tracing
 from copilot.adapters import build_adapters
+from copilot.api import console
 from copilot.auth import AuthError, Staff, TokenSigner, authenticate, load_staff
 from copilot.config import Settings, get_settings
 from copilot.db import open_pool
@@ -30,6 +32,7 @@ from copilot.domain import InboundMessage, Ticket, TicketStatus
 from copilot.graph.grounding import strip_citations
 from copilot.intake.service import IntakeRejected, IntakeResult, IntakeService
 from copilot.intake.sla import SlaPolicy
+from copilot.masking import install_log_masking
 
 log = logging.getLogger(__name__)
 _STATIC = Path(__file__).parent / "static"
@@ -74,18 +77,27 @@ def create_app(
                                          SlaPolicy.from_file(settings.sla_config_path), settings)
         app.state.signer = TokenSigner(settings.jwt_secret, settings.jwt_ttl_minutes)
         app.state.settings = settings
+        app.state.broadcaster = console.Broadcaster(settings.database_url)
+        install_log_masking()
+        app.state.tracer = tracing.install(tracing.from_settings(settings))
         try:
             yield
         finally:
+            await app.state.broadcaster.aclose()
+            await app.state.tracer.aclose()
             await adapters.aclose()
             await pool.close()
 
-    app = FastAPI(title="Support Ops Copilot", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Support Ops Copilot", version=__version__, lifespan=lifespan)
+    if settings.console_origins:
+        app.add_middleware(CORSMiddleware, allow_origins=settings.console_origins,
+                           allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
     app.include_router(_intake_router(), prefix="/v1/intake", tags=["intake"])
     app.include_router(_auth_router(), prefix="/v1/auth", tags=["auth"])
     app.include_router(_tickets_router(), prefix="/v1/tickets", tags=["tickets"],
                        dependencies=[Depends(current_staff)])
     app.include_router(_approvals_router(), prefix="/v1/approvals", tags=["approvals"])
+    app.include_router(console.router(current_staff), prefix="/v1")
 
     @app.get("/inbox", include_in_schema=False)
     async def inbox_page() -> FileResponse:
@@ -273,11 +285,75 @@ class ApprovalSummary(BaseModel):
     expires_at: datetime
 
 
+class RunOut(BaseModel):
+    id: int
+    run_no: int
+    graph_version: str
+    status: str
+    outcome: str | None
+    error: str | None
+    started_at: datetime
+    finished_at: datetime | None
+    trace_id: str | None
+    trace_url: str | None = None   # the run in Langfuse, when tracing is on
+
+
+class EvidenceOut(BaseModel):
+    chunk_id: str
+    rank: int
+    rerank_score: float | None
+    is_policy: bool
+    title: str | None = None
+
+
+class IssueDetail(BaseModel):
+    id: int
+    run_id: int | None
+    position: int
+    category: str
+    product_area: str | None
+    urgency: str | None
+    summary: str | None
+    status: str
+    route: str | None
+    confidence: float | None
+    evidence: list[EvidenceOut] = []
+
+
+class ProposalOut(BaseModel):
+    id: int
+    issue_id: int | None
+    run_id: int | None
+    action_type: str
+    params: dict
+    rationale: str | None
+    evidence_ids: list[str]
+    policy_outcome: str | None
+    policy_reasons: list | None
+    required_role: str | None
+    action_status: str | None
+    action_error: str | None
+    created_at: datetime
+
+
+class CostOut(BaseModel):
+    model_calls: int
+    input_tokens: int
+    output_tokens: int
+    compute_seconds: float
+    gpu_cost_usd: float
+    api_cost_usd: float
+
+
 class TicketDetail(Ticket):
     messages: list[MessageOut]
     drafts: list[DraftOut] = []
     briefs: list[BriefOut] = []
     approvals: list[ApprovalSummary] = []
+    runs: list[RunOut] = []
+    issues: list[IssueDetail] = []
+    proposals: list[ProposalOut] = []
+    cost: CostOut | None = None
 
 
 class ReplyIn(BaseModel):
@@ -363,6 +439,34 @@ def _tickets_router() -> APIRouter:
                 "JOIN support.proposals p ON p.id = a.proposal_id WHERE a.ticket_id = %s ORDER BY a.id",
                 [ticket["id"]])
             ticket["approvals"] = await cur.fetchall()
+            cur = await conn.execute(
+                "SELECT * FROM support.case_runs WHERE ticket_id = %s ORDER BY id", [ticket["id"]])
+            tracer = tracing.tracer()
+            ticket["runs"] = [{**r, "trace_url": tracer.trace_url(r["trace_id"])}
+                              for r in await cur.fetchall()]
+            cur = await conn.execute(
+                "SELECT i.*, coalesce((SELECT jsonb_agg(jsonb_build_object("
+                "  'chunk_id', e.chunk_id, 'rank', e.rank, 'rerank_score', e.rerank_score, "
+                "  'is_policy', e.is_policy, 'title', c.title_path) ORDER BY e.rank) "
+                "  FROM support.issue_evidence e LEFT JOIN kb.chunks c ON c.id = e.chunk_id "
+                "  WHERE e.issue_id = i.id), '[]') AS evidence "
+                "FROM support.issues i WHERE i.ticket_id = %s ORDER BY i.id", [ticket["id"]])
+            ticket["issues"] = await cur.fetchall()
+            cur = await conn.execute(
+                "SELECT p.id, p.issue_id, p.run_id, p.action_type, p.params, p.rationale, "
+                "p.evidence_ids, p.created_at, d.outcome AS policy_outcome, "
+                "d.reasons AS policy_reasons, d.required_role, x.status AS action_status, "
+                "x.error AS action_error FROM support.proposals p "
+                "LEFT JOIN LATERAL (SELECT * FROM support.policy_decisions d WHERE d.proposal_id = p.id "
+                "                   ORDER BY d.id DESC LIMIT 1) d ON true "
+                "LEFT JOIN support.actions x ON x.proposal_id = p.id "
+                "WHERE p.ticket_id = %s ORDER BY p.id", [ticket["id"]])
+            ticket["proposals"] = await cur.fetchall()
+            cur = await conn.execute(
+                "SELECT model_calls, input_tokens, output_tokens, compute_ms / 1000.0 AS compute_seconds, "
+                "gpu_cost_usd, api_cost_usd FROM metrics.ticket_facts WHERE ticket_id = %s",
+                [ticket["id"]])
+            ticket["cost"] = await cur.fetchone()
         return ticket
 
     @router.post("/{key}/reply", status_code=202, response_model=ReplyOut)

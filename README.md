@@ -15,8 +15,8 @@ This repository follows its build order.
 | 3. Actions and policy | Typed proposals, OPA rules with tests, idempotent executor, auto-resolution | **done** |
 | 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | **done** |
 | 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | **done** |
-| 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | next |
-| 7. Proof | Evaluation set, injection tests, threshold tuning, recorded demo | |
+| 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | **done** |
+| 7. Proof | Evaluation set, injection tests, threshold tuning, recorded demo | next |
 
 ## What milestone 1 gives you
 
@@ -292,6 +292,102 @@ Everything above writes to the ticket's audit chain: `delivered`, `delivery_fail
 Schema changes are in `0009_delivery_sla_follow_ups.sql`. The worker now also listens on the
 `outbound` queue.
 
+## What milestone 6 adds
+
+**Tracing** (`copilot/tracing.py`). Every case run is one Langfuse trace, sent over
+OpenTelemetry (OTLP/HTTP JSON to `/api/public/otel/v1/traces`), with no Langfuse SDK:
+
+| Langfuse | The copilot |
+|---|---|
+| session | the ticket (`T-000123`), so every run of a ticket sits together |
+| trace | one run of the graph; a paused run that resumes after an approval stays on the same trace (`case_run`, then `case_resume`) |
+| span | each graph node, plus `hybrid_search` inside `retrieve` with the chunk IDs, scores, policy and version it returned |
+| generation | each model call attempt: model, prompt name and version, tokens, compute time and cost |
+| score | `grounding_passed` (boolean, on the grounding span) and `approval_verdict` (approved, rejected or edited) |
+
+- The trace ID is stored on `support.case_runs.trace_id`, and every audit event written during
+  the run carries it, so the audit trail links straight to the trace. The console and
+  `GET /v1/tickets/{key}` give the trace link.
+- Sending never blocks the run: spans queue in memory (at most 10,000) and a background task
+  sends them in batches every 2 seconds. If Langfuse is down, spans are dropped and counted,
+  and the case carries on. A pause for approval is recorded as `paused`, not as an error.
+- Tracing is off until `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set.
+
+**Masking** (`copilot/masking.py`). Presidio's pattern recognizers (no language model, no
+download) replace card numbers, email addresses, phone numbers, IBANs and IP addresses with
+`<EMAIL_ADDRESS>` and the like in everything sent to Langfuse, inputs and outputs included,
+and in the API's and worker's log lines. The database keeps the real text: the audit trail is
+the record and stays exact.
+
+**Cost per ticket.** Each model call records its tokens and its compute time (Ollama's
+`prompt_eval_duration + eval_duration`). `config/models.yaml` has reference prices:
+
+```yaml
+pricing:
+  gpu_hour_usd: 0.70          # what an hour of the GPU would cost to rent
+  tokens:                     # a hosted API's list price per million tokens, for comparison
+    qwen3.5:4b: {input: 0.05, output: 0.20}
+    qwen3.5:9b: {input: 0.10, output: 0.40}
+```
+
+`support.model_calls` stores `compute_ms`, `gpu_cost_usd` and `api_cost_usd` for each call.
+These are notional: the models run on your own machine, so the real cost is the electricity.
+Change the prices to match your own hardware.
+
+**Node timings.** Every node's duration and result (`ok`, `paused` or `error`) goes into
+`support.node_timings`, whether or not tracing is on.
+
+**Metrics** (`db/migrations/0010_visibility.sql`, `copilot/metrics.py`). Views in the
+`metrics` schema compute the design's ten numbers straight from the tables, so there is no
+separate pipeline to keep in step:
+
+| Metric | Definition |
+|---|---|
+| Auto-resolution rate | tickets the copilot resolved with no action by any person ÷ finished tickets |
+| 7-day reopen rate | auto-resolved tickets the customer reopened within 7 days ÷ auto-resolved tickets |
+| Handling time | created → resolved or closed, p50 and p90, split into auto, assisted and escalated |
+| Time to escalation | created → first escalation, p50 and p90 |
+| Approval wait | requested → decided, by approver role, with the oldest still waiting |
+| Time per stage | average, p50 and p90 duration of each graph node |
+| Exceptions | escalations by reason code |
+| Unauthorised actions | executed actions without a matching `allow` or approval; must be 0 |
+| First-pass grounding | first drafts of each issue that passed the grounding check ÷ first drafts |
+| Cost per resolved ticket | GPU cost, hosted-API equivalent, tokens and GPU-seconds ÷ finished tickets |
+
+Tickets count on the day they were created, so a day's rates settle as its tickets finish.
+`GET /v1/metrics?days=30` (or `start`/`end`) returns all of them, by day, category and tier,
+for `manager` and `support_lead`.
+
+**The manager console** (`web/`: Vite, React, TypeScript, Tailwind with shadcn/ui
+components, ECharts). Four screens:
+
+- **Queue**: open tickets, nearest SLA deadline first, with live countdowns, stage counts you
+  can filter by, and the waiting approvals. It updates as tickets change: Postgres triggers
+  `NOTIFY console`, the API's `GET /v1/events` streams it over server-sent events, and the
+  screen reloads what changed.
+- **Approvals**: the inbox for your roles, oldest first, with approve, reject (with a comment)
+  and edit (the proposal's parameters as JSON).
+- **Ticket**: the conversation; each issue with its evidence (article, chunk, score); the
+  proposals with the policy's decision, reasons and the approval; drafts and the case brief;
+  each run with its Langfuse link; the model cost; and the audit timeline with the chain check.
+- **Analytics** (managers and support leads): the ten metrics for 7, 30 or 90 days; charts of
+  tickets and the auto-resolution rate per day, time per stage, exceptions and approval wait,
+  each with a table view; and the numbers by category and tier.
+
+The `web` Compose service builds it and serves it with Caddy on http://localhost:8088, which
+also proxies `/v1` to the API (with buffering off for the event stream). To work on it:
+
+```bash
+cd web && npm install && npm run dev       # http://localhost:5173, proxies /v1 to localhost:8000
+```
+
+**Langfuse in Compose.** `docker compose --profile observability up -d` adds Langfuse (web and
+worker), ClickHouse, MinIO and Valkey. Langfuse keeps its own database, `langfuse`, in the same
+Postgres. On first start it creates the organisation, the `support-copilot` project, its API
+keys and an admin user from `.env` (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`,
+`LANGFUSE_ADMIN_EMAIL`, `LANGFUSE_ADMIN_PASSWORD`). Set `LANGFUSE_HOST=http://langfuse-web:3000`
+and restart the API and worker to start tracing; open http://localhost:3000 to read the traces.
+
 ## Run it with Docker Compose
 
 ```bash
@@ -308,8 +404,14 @@ docker compose run --rm worker copilot ingest    # index knowledge/ and the tria
 The models are set in `config/models.yaml`. To serve them with vLLM instead of Ollama, set
 `backend: openai` there and point `LLM_BASE_URL` at the vLLM server's `/v1`.
 
-API docs: http://localhost:8000/docs · simulated systems: http://localhost:8100/docs ·
-Mailpit: http://localhost:8025
+Console: http://localhost:8088 · API docs: http://localhost:8000/docs · simulated systems:
+http://localhost:8100/docs · Mailpit: http://localhost:8025
+
+For tracing, add the `observability` profile (see milestone 6 above):
+
+```bash
+docker compose --profile observability up -d
+```
 
 ## Run it without Docker (development)
 
@@ -331,6 +433,7 @@ docker run -d -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-lates
 opa run --server --addr 127.0.0.1:8181 policies &      # the policy decision point
 uv run copilot ingest
 uv run procrastinate --app=copilot.queue.app worker --queues=tickets,maintenance,outbound
+cd web && npm install && npm run dev  # the console on http://localhost:5173
 ```
 
 `uv run copilot run-ticket <id>` runs the graph for one ticket in the foreground, without
@@ -479,6 +582,19 @@ Milestone 5 tests:
   unread on failure, and the Mailpit API;
 - `tests/test_worker_tasks.py`: the worker tasks as the worker calls them.
 
+Milestone 6 tests:
+- `tests/test_masking.py`: each kind of personal data masked, nested values, log lines and
+  tracebacks;
+- `tests/test_tracing.py`: a recording stand-in for Langfuse checks one trace per run with a span
+  per node, generations with tokens and cost, retrieval scores, personal data masked before
+  sending, the approval verdict score and the resumed run on the same trace, Langfuse being
+  down without harm to the case, tracing switched off, node timings, and the prices;
+- `tests/test_console.py`: each metric from real runs (auto-resolution and reopening,
+  escalations, approval waits, first-pass grounding), role checks, the live queue, the ticket
+  detail, and the event stream (LISTEN/NOTIFY, a slow reader told to reload, the SSE format).
+
+Check the console with `cd web && npx tsc --noEmit && npm run build`.
+
 ## Layout
 
 ```
@@ -499,6 +615,10 @@ src/copilot/
   llm/                       model clients (Ollama, OpenAI-compatible, TEI) and typed calls
   api/main.py                FastAPI: intake, sign-in, tickets, audit, approvals; serves the inbox
   api/static/inbox.html      the approval inbox (one page, no build step)
+  api/console.py             the console's API: live queue, server-sent events, metrics
+  metrics.py                 the ten metrics, read from the `metrics` views
+  tracing.py                 Langfuse tracing over OTLP: sessions, traces, spans, generations, scores
+  masking.py                 Presidio masking for traces and logs
   outbound.py                reply delivery: SMTP email with threading headers, chat, retries and hand-over
   timers.py                  SLA checks (50/80/100%) and follow-ups (close if quiet, confirm access)
   approvals.py               approval decisions, the inbox query, expiry and escalation to a manager
@@ -511,4 +631,5 @@ src/copilot/
   seed.py                    deterministic synthetic world with planted scenarios
   worker/tasks.py            case runs, delivery, SLA checks, follow-ups, inbox polling, approval expiry, nightly integrity checks
 tests/
+web/                         the manager console (Vite, React, TypeScript, ECharts); Caddy serves it
 ```

@@ -11,6 +11,8 @@ from typing import Any, Literal
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
+from copilot import tracing
+
 ActorType = Literal["system", "node", "person"]
 EventType = Literal[
     "received", "message_received", "classified", "context_fetched", "retrieved", "drafted", "proposed",
@@ -32,7 +34,10 @@ async def record(
     payload: dict[str, Any] | None = None,
     trace_id: str | None = None,
 ) -> dict:
-    """Append one event and return its id, sequence number and hash."""
+    """Append one event and return its id, sequence number and hash. Inside a traced run the
+    event carries the Langfuse trace id, so the console can link the two."""
+    if trace_id is None:
+        trace_id = tracing.current_trace_id()
     cur = await conn.execute(
         """
         INSERT INTO audit.events (ticket_id, actor_type, actor_id, event_type, payload, trace_id)

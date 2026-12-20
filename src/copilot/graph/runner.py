@@ -20,7 +20,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.types import Command
 from pydantic import BaseModel
 
-from copilot import audit
+from copilot import audit, tracing
 from copilot.graph import state as _state
 from copilot.graph.build import build_graph
 from copilot.graph.deps import Deps
@@ -57,11 +57,12 @@ class CaseRunner:
             if ticket is None:
                 return {"skipped": "no such ticket"}
             cur = await conn.execute(
-                "SELECT id, thread_id FROM support.case_runs WHERE ticket_id = %s AND status = 'started'",
-                [ticket_id])
+                "SELECT id, thread_id, trace_id FROM support.case_runs "
+                "WHERE ticket_id = %s AND status = 'started'", [ticket_id])
             run = await cur.fetchone()
             if run:
-                return {"run_id": run["id"], "thread_id": run["thread_id"], "resumed": True}
+                return {"run_id": run["id"], "thread_id": run["thread_id"],
+                        "trace_id": run["trace_id"], "resumed": True}
             if ticket["status"] in SKIP_STATUSES:
                 return {"skipped": ticket["status"]}
             if ticket["status"] == "draft_ready":
@@ -78,10 +79,13 @@ class CaseRunner:
                 [ticket_id])
             run_no = (await cur.fetchone())["n"]
             thread_id = f"ticket:{ticket_id}:run:{run_no}"
+            trace_id = tracing.new_trace_id() if tracing.tracer().enabled else None
             cur = await conn.execute(
-                "INSERT INTO support.case_runs (ticket_id, run_no, thread_id, graph_version) "
-                "VALUES (%s, %s, %s, %s) RETURNING id", [ticket_id, run_no, thread_id, GRAPH_VERSION])
-            return {"run_id": (await cur.fetchone())["id"], "thread_id": thread_id, "resumed": False}
+                "INSERT INTO support.case_runs (ticket_id, run_no, thread_id, graph_version, trace_id) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                [ticket_id, run_no, thread_id, GRAPH_VERSION, trace_id])
+            return {"run_id": (await cur.fetchone())["id"], "thread_id": thread_id,
+                    "trace_id": trace_id, "resumed": False}
 
     async def run(self, ticket_id: int) -> dict[str, Any]:
         run = await self._open_run(ticket_id)
@@ -95,16 +99,39 @@ class CaseRunner:
         interrupted mid-resume: it is continued the same way."""
         async with self.deps.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
-                "SELECT id, thread_id, status FROM support.case_runs WHERE ticket_id = %s "
+                "SELECT id, thread_id, status, trace_id FROM support.case_runs WHERE ticket_id = %s "
                 "AND status IN ('waiting', 'started') FOR UPDATE", [ticket_id])
             row = await cur.fetchone()
             if row is None:
                 return {"skipped": "no paused run"}
             await conn.execute("UPDATE support.case_runs SET status = 'started' WHERE id = %s", [row["id"]])
         return await self._drive(ticket_id, {"run_id": row["id"], "thread_id": row["thread_id"],
-                                             "resumed": True})
+                                             "trace_id": row["trace_id"], "resumed": True})
 
     async def _drive(self, ticket_id: int, run: dict[str, Any]) -> dict[str, Any]:
+        """One invocation of the run, traced as one root span of the run's trace (a run that
+        pauses and resumes shows two: "case_run" and "case_resume")."""
+        t = tracing.tracer()
+        if t.enabled and not run.get("trace_id"):
+            # Tracing was turned on while the run was open.
+            run["trace_id"] = tracing.new_trace_id()
+            async with self.deps.pool.connection() as conn:
+                await conn.execute("UPDATE support.case_runs SET trace_id = %s WHERE id = %s",
+                                   [run["trace_id"], run["run_id"]])
+        async with t.trace(trace_id=run.get("trace_id"),
+                           name="case_resume" if run["resumed"] else "case_run",
+                           session_id=tracing.ticket_session(ticket_id),
+                           metadata={"ticket_id": ticket_id, "run_id": run["run_id"],
+                                     "graph_version": GRAPH_VERSION},
+                           tags=["copilot", GRAPH_VERSION]) as root:
+            result = await self._invoke(ticket_id, run)
+            if root is not None:
+                root.end(output={k: result.get(k) for k in ("outcome", "route")})
+        if t.enabled:
+            await t.flush()
+        return result
+
+    async def _invoke(self, ticket_id: int, run: dict[str, Any]) -> dict[str, Any]:
         config = {"configurable": {"thread_id": run["thread_id"]}}
         graph_input: Any = CaseState(ticket_id=ticket_id, run_id=run["run_id"])
         snapshot = await self.graph.aget_state(config)

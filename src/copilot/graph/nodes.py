@@ -20,7 +20,7 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
 
-from copilot import audit, outbound, timers
+from copilot import audit, outbound, timers, tracing
 from copilot.actions.executor import NotAuthorised
 from copilot.actions.facts import policy_input
 from copilot.actions.types import ActionProposal, idempotency_key, payload_hash
@@ -77,10 +77,12 @@ class CaseNodes:
         for i, c in enumerate(calls, start=1):
             await conn.execute(
                 "INSERT INTO support.model_calls (ticket_id, run_id, node, model, prompt_version, "
-                "attempt, kind, ok, error, input_tokens, output_tokens, duration_ms) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "attempt, kind, ok, error, input_tokens, output_tokens, duration_ms, compute_ms, "
+                "gpu_cost_usd, api_cost_usd) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 [state.ticket_id, state.run_id, node, c.model, prompt_version, i, c.kind, c.ok,
-                 c.error, c.input_tokens, c.output_tokens, c.duration_ms])
+                 c.error, c.input_tokens, c.output_tokens, c.duration_ms, c.compute_ms,
+                 c.gpu_cost_usd, c.api_cost_usd])
         fallback = [c for c in calls if c.kind.startswith("fallback")]
         if fallback:
             await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id=node,
@@ -120,7 +122,8 @@ class CaseNodes:
                     {"role": "user", "content": f"<ticket>\n{state.customer_text}\n</ticket>"}]
         knn = await self._knn(state.customer_text)
         try:
-            result = await self.d.llm.call("triage", messages, TriageOutput)
+            result = await self.d.llm.call("triage", messages, TriageOutput,
+                                             prompt_version=prompt.version)
         except StructuredOutputFailed as exc:
             async with self.d.pool.connection() as conn, conn.transaction():
                 await self._record_calls(conn, state, "triage", prompt.version, exc.calls)
@@ -240,11 +243,20 @@ class CaseNodes:
             return {"escalation": held}   # this issue only: the others carry on
         rule = self.d.routing.categories.get(issue.category)
         plan = (state.context.subscription or {}).get("plan_code") if state.context else None
-        async with self.d.pool.connection() as conn:
+        async with tracing.tracer().span(
+                "hybrid_search", input={"query": issue.search_query},
+                product_area=issue.product_area, plan=plan,
+                policy_document=rule.policy_document if rule else None) as span, \
+                self.d.pool.connection() as conn:
             retrieval = await hybrid_search(
                 conn, self.d.embedder, self.d.reranker, query=issue.search_query,
                 product_area=issue.product_area, plan=plan,
                 policy_document=rule.policy_document if rule else None)
+            if span is not None:
+                span.end(output=[{"chunk_id": e.chunk_id, "score": round(e.rerank_score, 4),
+                                  "version": e.document_version[:12], "policy": e.is_policy}
+                                 for e in retrieval.evidence],
+                         candidates=retrieval.candidates, top_score=round(retrieval.top_score, 4))
         async with self.d.pool.connection() as conn, conn.transaction():
             for rank, ev in enumerate(retrieval.evidence, start=1):
                 await conn.execute(
@@ -287,7 +299,8 @@ class CaseNodes:
                                part=_part(issue.position, state.issue_count))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         try:
-            result = await self.d.llm.call("resolution", messages, DraftOutput)
+            result = await self.d.llm.call("resolution", messages, DraftOutput,
+                                             prompt_version=prompt.version)
         except StructuredOutputFailed as exc:
             async with self.d.pool.connection() as conn, conn.transaction():
                 await self._record_calls(conn, state, "resolve", prompt.version, exc.calls)
@@ -312,6 +325,12 @@ class CaseNodes:
         result = check_grounding(state.draft.reply, state.evidence, state.context)
         max_attempts = self.d.routing.grounding.max_attempts
         update: dict[str, Any] = {"grounding": result, "route": ["grounding_check"]}
+        tracing.tracer().score(
+            "grounding_passed", result.passed, data_type="BOOLEAN",
+            observation_id=tracing.current_span_id(),
+            comment="; ".join(result.reasons)[:500] or None,
+            metadata={"issue_id": state.issue.id, "attempt": state.grounding_attempts,
+                      "citations": result.citations})
         async with self.d.pool.connection() as conn, conn.transaction():
             await audit.record(conn, ticket_id=state.ticket_id, actor_type="node",
                                actor_id="grounding_check", event_type="grounding_checked", payload={
@@ -834,7 +853,8 @@ class CaseNodes:
         user = f"<ticket>\n{state.customer_text}\n</ticket>\n\n<case>\n{case}\n</case>"
         messages = [{"role": "system", "content": prompt.render()}, {"role": "user", "content": user}]
         try:
-            result = await self.d.llm.call("escalation", messages, CaseBrief)
+            result = await self.d.llm.call("escalation", messages, CaseBrief,
+                                             prompt_version=prompt.version)
         except StructuredOutputFailed as exc:
             async with self.d.pool.connection() as conn, conn.transaction():
                 await self._record_calls(conn, state, "escalate", prompt.version, exc.calls)

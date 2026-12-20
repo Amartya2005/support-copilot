@@ -40,3 +40,14 @@ embeddings:
 reranker:
   # Served by Hugging Face text-embeddings-inference (the "reranker" compose service).
   model: BAAI/bge-reranker-v2-m3
+
+# Reference prices for the notional cost per ticket (milestone 6). The copilot runs its own
+# models, so the real cost is GPU time: each chat call's compute time (Ollama's prompt and
+# eval durations; wall time on other servers) is priced at gpu_hour_usd. The token prices
+# are what a hosted API with a comparable model would charge, for comparison only.
+# These are illustrative figures: set them to your own GPU and the prices you compare with.
+pricing:
+  gpu_hour_usd: 0.70          # an L4-class cloud GPU, on demand
+  tokens:                     # USD per million tokens
+    qwen3.5:4b: {input: 0.05, output: 0.20}
+    qwen3.5:9b: {input: 0.10, output: 0.40}
