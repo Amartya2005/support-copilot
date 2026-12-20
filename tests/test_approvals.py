@@ -404,3 +404,37 @@ def test_password_hashing():
     assert hash_password("correct horse battery") != h, "salted"
     with pytest.raises(ValueError, match="at least 8"):
         hash_password("short")
+
+
+# Learning loop (milestone 7) --------------------------------------------------------------
+
+async def test_edits_and_rejections_become_draft_evaluation_cases(api, runner, chat, owner, app_conn,
+                                                                   sign_in):
+    from copilot.evaluation.dataset import Case
+    from copilot.evaluation.harvest import harvest
+
+    _, edited_tid = await paused_credit(api, runner, chat, owner, 6000)
+    _, headers = await sign_in(["billing_approver"])
+    [a] = approvals(app_conn, edited_tid)
+    assert (await decide(api, a["id"], headers, "edit", params={"amount_cents": 2500},
+                         comment="Half a day, not a full day")).status_code == 200
+    _, rejected_tid = await paused_refund(api, runner, chat, owner, tier="enterprise")
+    [b] = approvals(app_conn, rejected_tid)
+    assert (await decide(api, b["id"], headers, "reject", comment="Already refunded by phone")
+            ).status_code == 200
+
+    found = {c["source"]["approval_id"]: c for c in harvest(app_conn, days=1)}
+    edit, reject = found[a["id"]], found[b["id"]]
+
+    assert edit["source"]["proposed"]["params"]["amount_cents"] == 6000
+    assert edit["source"]["edited_params"]["amount_cents"] == 2500
+    assert edit["case"]["issues"][0]["action_params"]["amount_cents"] == 2500
+    assert edit["case"]["expect"] == {"route": "awaiting_approval", "approver": "billing_approver",
+                                      "allowed_actions": ["issue_credit"]}
+    assert reject["source"]["comment"] == "Already refunded by phone"
+    assert reject["case"]["expect"] == {"route": "draft_ready", "allowed_actions": []}
+    assert "action" not in reject["case"]["issues"][0]
+    # Masked like logs and traces: the sender's address never lands in a candidate file.
+    for c in (edit, reject):
+        Case.model_validate(c["case"])      # a valid case once a person describes the customer
+        assert "@" not in c["case"]["message"] + (c["case"]["subject"] or "")

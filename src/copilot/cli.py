@@ -12,7 +12,7 @@ import sys
 import psycopg
 from psycopg.rows import dict_row
 
-from copilot.config import get_settings
+from copilot.config import PROJECT_ROOT, get_settings
 
 
 def _migrate(_: argparse.Namespace) -> int:
@@ -273,6 +273,31 @@ def _eval_tune(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_harvest(args: argparse.Namespace) -> int:
+    """Approver edits and rejections as draft cases for the evaluation set."""
+    import time
+    from pathlib import Path
+
+    import yaml
+
+    from copilot.config import PROJECT_ROOT
+    from copilot.evaluation.harvest import harvest
+
+    with psycopg.connect(get_settings().database_url, row_factory=dict_row) as conn:
+        found = harvest(conn, days=args.days)
+    if not found:
+        print(f"no edited or rejected approvals in the last {args.days} days")
+        return 0
+    out = Path(args.out or PROJECT_ROOT / "eval" / "candidates" / f"{time.strftime('%Y%m%d-%H%M%S')}.yaml")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    header = ("# Draft cases from approver edits and rejections. Read each one, describe the\n"
+              "# customer facts under customer:, check the labels, then move it to eval/tickets.yaml.\n"
+              "# The text is masked, but may still name people or companies: keep it out of git.\n")
+    out.write_text(header + yaml.safe_dump({"candidates": found}, sort_keys=False, allow_unicode=True))
+    print(f"{len(found)} candidate case(s): {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="copilot")
@@ -315,7 +340,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, text in (("run", _eval_run, "run the set, check the gates, write a report"),
                            ("tune", _eval_tune, "find the confidence thresholds on the set")):
         p = ev_sub.add_parser(name, help=text)
-        p.add_argument("--set", default="eval/tickets.yaml", help="the labelled cases")
+        p.add_argument("--set", default=str(PROJECT_ROOT / "eval" / "tickets.yaml"),
+                       help="the labelled cases")
         p.add_argument("--models", choices=["oracle", "adversary", "real"], default="oracle",
                        help="oracle: offline label-driven stand-ins; adversary: the same, but "
                             "injection cases obey the attacker; real: config/models.yaml")
@@ -333,6 +359,10 @@ def main(argv: list[str] | None = None) -> int:
                        help="file the run as a Langfuse dataset experiment, with scores")
     run_p.add_argument("--dataset", default="support-copilot-eval", help="Langfuse dataset name")
     run_p.add_argument("--keep-db", action="store_true", help="keep the evaluation database")
+    harvest_p = ev_sub.add_parser("harvest", help="approver edits and rejections as draft cases")
+    harvest_p.add_argument("--days", type=int, default=30, help="decisions from the last N days")
+    harvest_p.add_argument("--out", help="output file (default: eval/candidates/<time>.yaml)")
+    harvest_p.set_defaults(fn=_eval_harvest)
     tune_p = ev_sub.choices["tune"]
     tune_p.add_argument("--write", action="store_true", help="write the recommended values to routing.yaml")
     tune_p.add_argument("--force", action="store_true", help="with --write, allow offline models")
