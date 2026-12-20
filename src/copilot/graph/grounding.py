@@ -50,7 +50,7 @@ def strip_citations(text: str) -> str:
 
 # Extraction ------------------------------------------------------------------------------
 
-def _amounts(text: str) -> set[int]:
+def amounts_in(text: str) -> set[int]:
     out = set()
     for m in _AMOUNT.finditer(text):
         raw = (m.group("a") or m.group("b")).replace(",", "")
@@ -71,7 +71,7 @@ def _dates(text: str) -> set[tuple[int, int, int | None]]:
 
 def _values(text: str) -> dict[str, set]:
     return {
-        "amount": _amounts(text),
+        "amount": amounts_in(text),
         "date": _dates(text),
         "id": set(_IDS.findall(text)),
         "plan": {p.lower() for p in _PLAN.findall(text)},

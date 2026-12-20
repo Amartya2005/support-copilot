@@ -1,7 +1,9 @@
-"""The Copilot API: intake for every channel, and read access to tickets and their audit trail.
+"""The Copilot API: intake for every channel, staff sign-in, tickets and their audit trail,
+and the approval inbox.
 
-Milestone 1 has no authentication: bind it to localhost only. JWT auth with roles arrives with
-the approval inbox (milestone 4).
+Intake is public (customers use it). Everything else needs a staff token from
+POST /v1/auth/token, sent as `Authorization: Bearer <token>`; approval decisions also need the
+approval's role. The inbox page at /inbox uses the same API.
 """
 
 from __future__ import annotations
@@ -9,14 +11,18 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from copilot import audit
+from copilot import approvals, audit
 from copilot.adapters import build_adapters
+from copilot.auth import AuthError, Staff, TokenSigner, authenticate, load_staff
 from copilot.config import Settings, get_settings
 from copilot.db import open_pool
 from copilot.domain import InboundMessage, Ticket, TicketStatus
@@ -25,6 +31,29 @@ from copilot.intake.service import IntakeRejected, IntakeResult, IntakeService
 from copilot.intake.sla import SlaPolicy
 
 log = logging.getLogger(__name__)
+_STATIC = Path(__file__).parent / "static"
+_bearer = HTTPBearer(auto_error=False)
+
+
+async def current_staff(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> Staff:
+    """The signed-in staff member, with roles re-read from the database on every request."""
+    if credentials is None:
+        raise HTTPException(401, "sign in first", headers={"WWW-Authenticate": "Bearer"})
+    try:
+        staff_id = request.app.state.signer.verify(credentials.credentials)
+    except AuthError as exc:
+        raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from exc
+    async with request.app.state.pool.connection() as conn:
+        staff = await load_staff(conn, staff_id)
+    if staff is None:
+        raise HTTPException(401, "this account is not active", headers={"WWW-Authenticate": "Bearer"})
+    return staff
+
+
+CurrentStaff = Annotated[Staff, Depends(current_staff)]
 
 
 def create_app(
@@ -42,6 +71,8 @@ def create_app(
         app.state.adapters = adapters
         app.state.intake = IntakeService(pool, adapters.crm,
                                          SlaPolicy.from_file(settings.sla_config_path), settings)
+        app.state.signer = TokenSigner(settings.jwt_secret, settings.jwt_ttl_minutes)
+        app.state.settings = settings
         try:
             yield
         finally:
@@ -50,7 +81,14 @@ def create_app(
 
     app = FastAPI(title="Support Ops Copilot", version="0.1.0", lifespan=lifespan)
     app.include_router(_intake_router(), prefix="/v1/intake", tags=["intake"])
-    app.include_router(_tickets_router(), prefix="/v1/tickets", tags=["tickets"])
+    app.include_router(_auth_router(), prefix="/v1/auth", tags=["auth"])
+    app.include_router(_tickets_router(), prefix="/v1/tickets", tags=["tickets"],
+                       dependencies=[Depends(current_staff)])
+    app.include_router(_approvals_router(), prefix="/v1/approvals", tags=["approvals"])
+
+    @app.get("/inbox", include_in_schema=False)
+    async def inbox_page() -> FileResponse:
+        return FileResponse(_STATIC / "inbox.html", media_type="text/html")
 
     @app.get("/healthz", tags=["ops"])
     async def healthz() -> dict:
@@ -178,9 +216,34 @@ class DraftOut(BaseModel):
     created_at: datetime
 
 
+class BriefOut(BaseModel):
+    id: int
+    queue: str
+    brief: dict
+    model: str | None
+    created_at: datetime
+
+
+class ApprovalSummary(BaseModel):
+    id: int
+    proposal_id: int
+    action_type: str
+    params: dict
+    required_role: str
+    status: str
+    requested_by: str
+    decided_by: str | None
+    decided_at: datetime | None
+    comment: str | None
+    edited_params: dict | None
+    expires_at: datetime
+
+
 class TicketDetail(Ticket):
     messages: list[MessageOut]
     drafts: list[DraftOut] = []
+    briefs: list[BriefOut] = []
+    approvals: list[ApprovalSummary] = []
 
 
 class AuditEventOut(BaseModel):
@@ -245,6 +308,14 @@ def _tickets_router() -> APIRouter:
                 "SELECT * FROM support.drafts WHERE ticket_id = %s ORDER BY created_at DESC",
                 [ticket["id"]])
             ticket["drafts"] = [{**d, "reply": strip_citations(d["body"])} for d in await cur.fetchall()]
+            cur = await conn.execute(
+                "SELECT * FROM support.case_briefs WHERE ticket_id = %s ORDER BY id DESC", [ticket["id"]])
+            ticket["briefs"] = await cur.fetchall()
+            cur = await conn.execute(
+                "SELECT a.*, p.action_type, p.params FROM support.approvals a "
+                "JOIN support.proposals p ON p.id = a.proposal_id WHERE a.ticket_id = %s ORDER BY a.id",
+                [ticket["id"]])
+            ticket["approvals"] = await cur.fetchall()
         return ticket
 
     @router.get("/{key}/audit", response_model=AuditTrail)
@@ -257,6 +328,121 @@ def _tickets_router() -> APIRouter:
             problems = await audit.verify_chain(conn, f"ticket:{ticket['id']}")
         return {"ticket_ref": ticket["ref"], "chain_intact": not problems,
                 "problems": problems, "events": events}
+
+    return router
+
+
+# Auth ----------------------------------------------------------------------------------------
+
+class TokenIn(BaseModel):
+    email: str = Field(max_length=320)
+    password: str = Field(max_length=500)
+
+
+class StaffOut(BaseModel):
+    id: int
+    email: str
+    name: str
+    roles: list[str]
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: datetime
+    staff: StaffOut
+
+
+def _auth_router() -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/token", response_model=TokenOut)
+    async def token(body: TokenIn, request: Request) -> dict:
+        async with request.app.state.pool.connection() as conn:
+            staff = await authenticate(conn, body.email, body.password)
+        if staff is None:
+            raise HTTPException(401, "wrong email or password")
+        access, expires = request.app.state.signer.issue(staff)
+        return {"access_token": access, "expires_at": expires, "staff": staff.model_dump()}
+
+    @router.get("/me", response_model=StaffOut)
+    async def me(staff: CurrentStaff) -> Staff:
+        return staff
+
+    return router
+
+
+# Approvals -----------------------------------------------------------------------------------
+
+class ApprovalCard(BaseModel):
+    """One approval, with what an approver needs to decide it: the proposal, the evidence it
+    cites, policy's reasons and the facts policy saw, and the drafted reply."""
+
+    id: int
+    status: str
+    required_role: str
+    requested_by: str
+    decided_by: str | None
+    decided_at: datetime | None
+    comment: str | None
+    edited_params: dict | None
+    expires_at: datetime
+    created_at: datetime
+    escalated_from: int | None
+    can_decide: bool
+    ticket_id: int
+    ticket_ref: str
+    subject: str | None
+    tier: str | None
+    customer_id: str | None
+    priority: str | None
+    sla_due_at: datetime | None
+    contact_email: str
+    proposal_id: int
+    action_type: str
+    params: dict
+    rationale: str | None
+    evidence_ids: list[str]
+    payload_hash: str
+    policy_outcome: str | None
+    policy_reasons: list[str] | None
+    policy_input: dict | None
+    policy_version: str | None
+    draft: str | None
+    evidence: list[dict]
+
+
+def _approvals_router() -> APIRouter:
+    router = APIRouter()
+
+    @router.get("", response_model=list[ApprovalCard])
+    async def inbox(
+        request: Request, staff: CurrentStaff,
+        status: Annotated[str, Query(pattern="^(pending|approved|rejected|edited|expired)$")] = "pending",
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> list[dict]:
+        async with request.app.state.pool.connection() as conn:
+            return await approvals.inbox(conn, staff, status=status, limit=limit)
+
+    @router.get("/{approval_id}", response_model=ApprovalCard)
+    async def get_approval(approval_id: int, request: Request, staff: CurrentStaff) -> dict:
+        async with request.app.state.pool.connection() as conn:
+            row = await approvals.card(conn, approval_id, staff)
+        if row is None or row["required_role"] not in staff.roles:
+            raise HTTPException(404, "approval not found")
+        return row
+
+    @router.post("/{approval_id}/decision", response_model=ApprovalCard)
+    async def decide(approval_id: int, body: approvals.DecisionIn, request: Request,
+                     staff: CurrentStaff) -> dict:
+        settings = request.app.state.settings
+        async with request.app.state.pool.connection() as conn:
+            try:
+                async with conn.transaction():
+                    await approvals.decide(conn, approval_id, staff, body, queue=settings.worker_queue)
+            except approvals.DecisionRefused as exc:
+                raise HTTPException(exc.status, str(exc)) from exc
+            return await approvals.card(conn, approval_id, staff)
 
     return router
 

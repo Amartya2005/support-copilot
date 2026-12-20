@@ -13,21 +13,24 @@ import logging
 import re
 from typing import Any
 
+from langgraph.types import interrupt
 from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
+from pydantic import TypeAdapter
 
 from copilot import audit
 from copilot.actions.executor import NotAuthorised
 from copilot.actions.facts import policy_input
-from copilot.actions.types import idempotency_key, payload_hash
+from copilot.actions.types import ActionProposal, idempotency_key, payload_hash
 from copilot.adapters import AdapterError, AdapterUnavailable
 from copilot.graph.deps import Deps
-from copilot.graph.grounding import check_grounding, context_facts, strip_citations
+from copilot.graph.grounding import amounts_in, check_grounding, context_facts, strip_citations
 from copilot.graph.routing import gate_context, gate_retrieval, gate_triage, knn_vote
 from copilot.graph.state import (
     PRIORITY_ORDER,
     URGENCY_TO_PRIORITY,
     ActionRecord,
+    CaseBrief,
     CaseState,
     CustomerContext,
     DraftOutput,
@@ -38,9 +41,12 @@ from copilot.graph.state import (
 )
 from copilot.kb.ingest import vector_literal
 from copilot.kb.search import hybrid_search
+from copilot.llm.backends import ModelUnavailable
 from copilot.llm.structured import CallRecord, StructuredOutputFailed
 
 log = logging.getLogger(__name__)
+
+_PROPOSAL = TypeAdapter(ActionProposal)
 
 _DELIMITERS = re.compile(r"</?\s*(ticket|issue|customer_context|evidence|grounding_feedback)\b[^>]*>",
                          re.I)
@@ -166,35 +172,7 @@ class CaseNodes:
     async def customer_context(self, state: CaseState) -> dict:
         ticket = state.ticket or {}
         cid = ticket.get("customer_id")
-        context = CustomerContext(customer_id=cid)
-        if cid:
-            a = self.d.adapters
-            calls = {
-                "crm": a.crm.get_customer(cid),
-                "subs": a.subs.subscription(cid),
-                "billing": self._billing(cid),
-                "entitlements": a.entitlements.workspaces(cid),
-            }
-            results = await asyncio.gather(*calls.values(), return_exceptions=True)
-            for system, result in zip(calls, results, strict=True):
-                if isinstance(result, AdapterUnavailable | AdapterError):
-                    context.unavailable[system] = str(result)
-                elif isinstance(result, BaseException):
-                    raise result
-                elif system == "crm":
-                    context.customer = result.model_dump(mode="json") if result else None
-                elif system == "subs":
-                    context.subscription = result
-                elif system == "billing":
-                    context.invoices, context.refunds, context.chargebacks = result
-                else:
-                    context.workspaces = result
-            async with self.d.pool.connection() as conn:
-                cur = await conn.execute(
-                    "SELECT ref, subject, status, created_at FROM support.tickets "
-                    "WHERE customer_id = %s AND id <> %s ORDER BY created_at DESC LIMIT 5",
-                    [cid, state.ticket_id])
-                context.prior_tickets = await cur.fetchall()
+        context = await self._load_context(cid, state.ticket_id)
 
         escalation = gate_context(state.issues[0], context, self.d.routing)
         async with self.d.pool.connection() as conn, conn.transaction():
@@ -208,6 +186,41 @@ class CaseNodes:
                                    "workspaces": [(w["id"], w["status"]) for w in context.workspaces],
                                    "unavailable": context.unavailable})
         return {"context": context, "route": ["customer_context"], "escalation": escalation}
+
+    async def _load_context(self, cid: str | None, ticket_id: int) -> CustomerContext:
+        """The customer's records from every company system, fetched in parallel. A system
+        that cannot be reached is recorded as unavailable, never guessed."""
+        context = CustomerContext(customer_id=cid)
+        if not cid:
+            return context
+        a = self.d.adapters
+        calls = {
+            "crm": a.crm.get_customer(cid),
+            "subs": a.subs.subscription(cid),
+            "billing": self._billing(cid),
+            "entitlements": a.entitlements.workspaces(cid),
+        }
+        results = await asyncio.gather(*calls.values(), return_exceptions=True)
+        for system, result in zip(calls, results, strict=True):
+            if isinstance(result, AdapterUnavailable | AdapterError):
+                context.unavailable[system] = str(result)
+            elif isinstance(result, BaseException):
+                raise result
+            elif system == "crm":
+                context.customer = result.model_dump(mode="json") if result else None
+            elif system == "subs":
+                context.subscription = result
+            elif system == "billing":
+                context.invoices, context.refunds, context.chargebacks = result
+            else:
+                context.workspaces = result
+        async with self.d.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT ref, subject, status, created_at FROM support.tickets "
+                "WHERE customer_id = %s AND id <> %s ORDER BY created_at DESC LIMIT 5",
+                [cid, ticket_id])
+            context.prior_tickets = await cur.fetchall()
+        return context
 
     async def _billing(self, cid: str):
         b = self.d.adapters.billing
@@ -328,39 +341,47 @@ class CaseNodes:
         records: list[ProposalRecord] = []
         async with self.d.pool.connection() as conn, conn.transaction():
             for position, proposal, facts, decision in decided:
-                params = proposal.params()
-                digest = payload_hash(proposal.type, params)
-                cur = await conn.execute(
-                    "INSERT INTO support.proposals (ticket_id, issue_id, run_id, position, action_type, "
-                    "params, evidence_ids, rationale, payload_hash, idempotency_key) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                    [state.ticket_id, issue.id, state.run_id, position, proposal.type, Jsonb(params),
-                     proposal.evidence_ids, proposal.rationale, digest,
-                     idempotency_key(state.ticket_id, proposal.type, params)])
-                proposal_id = (await cur.fetchone())["id"]
-                cur = await conn.execute(
-                    "INSERT INTO support.policy_decisions (proposal_id, run_id, outcome, required_role, "
-                    "reasons, input, policy_version, payload_hash) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                    [proposal_id, state.run_id, decision.outcome, decision.required_role,
-                     Jsonb(decision.reasons), Jsonb(facts), self.d.policy.version, digest])
-                decision_id = (await cur.fetchone())["id"]
-                await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="resolve",
-                                   event_type="proposed", payload={
-                                       "proposal_id": proposal_id, "action_type": proposal.type,
-                                       "params": params, "evidence_ids": proposal.evidence_ids,
-                                       "payload_hash": digest})
-                await audit.record(conn, ticket_id=state.ticket_id, actor_type="node",
-                                   actor_id="policy_check", event_type="policy_decided", payload={
-                                       "proposal_id": proposal_id, "decision_id": decision_id,
-                                       "outcome": decision.outcome, "required_role": decision.required_role,
-                                       "reasons": decision.reasons, "policy_version": self.d.policy.version})
-                records.append(ProposalRecord(
-                    id=proposal_id, position=position, action_type=proposal.type, params=params,
-                    payload_hash=digest, decision_id=decision_id, outcome=decision.outcome,
-                    required_role=decision.required_role, reasons=decision.reasons))
+                records.append(await self._record_proposal(
+                    conn, state, position, proposal, facts, decision,
+                    actor_type="node", actor_id="resolve"))
         return {"proposals": records, "route": ["policy_check"],
                 "escalation": self._policy_escalation(records)}
+
+    async def _record_proposal(self, conn: AsyncConnection, state: CaseState, position: int,
+                               proposal, facts: dict, decision, *, actor_type: str, actor_id: str,
+                               edited_from: int | None = None) -> ProposalRecord:
+        """Store a proposal, OPA's decision with the exact input it saw, and their audit events."""
+        params = proposal.params()
+        digest = payload_hash(proposal.type, params)
+        cur = await conn.execute(
+            "INSERT INTO support.proposals (ticket_id, issue_id, run_id, position, action_type, "
+            "params, evidence_ids, rationale, payload_hash, idempotency_key) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            [state.ticket_id, state.issues[0].id, state.run_id, position, proposal.type, Jsonb(params),
+             proposal.evidence_ids, proposal.rationale, digest,
+             idempotency_key(state.ticket_id, proposal.type, params)])
+        proposal_id = (await cur.fetchone())["id"]
+        cur = await conn.execute(
+            "INSERT INTO support.policy_decisions (proposal_id, run_id, outcome, required_role, "
+            "reasons, input, policy_version, payload_hash) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            [proposal_id, state.run_id, decision.outcome, decision.required_role,
+             Jsonb(decision.reasons), Jsonb(facts), self.d.policy.version, digest])
+        decision_id = (await cur.fetchone())["id"]
+        await audit.record(conn, ticket_id=state.ticket_id, actor_type=actor_type, actor_id=actor_id,
+                           event_type="proposed", payload={
+                               "proposal_id": proposal_id, "action_type": proposal.type,
+                               "params": params, "evidence_ids": proposal.evidence_ids,
+                               "payload_hash": digest, "edited_from": edited_from})
+        await audit.record(conn, ticket_id=state.ticket_id, actor_type="node",
+                           actor_id="policy_check", event_type="policy_decided", payload={
+                               "proposal_id": proposal_id, "decision_id": decision_id,
+                               "outcome": decision.outcome, "required_role": decision.required_role,
+                               "reasons": decision.reasons, "policy_version": self.d.policy.version})
+        return ProposalRecord(
+            id=proposal_id, position=position, action_type=proposal.type, params=params,
+            payload_hash=digest, decision_id=decision_id, outcome=decision.outcome,
+            required_role=decision.required_role, reasons=decision.reasons, edited_from=edited_from)
 
     async def _stored_decisions(self, run_id: int) -> list[ProposalRecord]:
         async with self.d.pool.connection() as conn:
@@ -374,6 +395,7 @@ class CaseNodes:
 
     @staticmethod
     def _policy_escalation(records: list[ProposalRecord]) -> Escalation | None:
+        """A refusal stops the case. Proposals that need approval go to request_approval."""
         denied = [r for r in records if r.outcome == "deny"]
         if denied:
             return Escalation(
@@ -381,14 +403,159 @@ class CaseNodes:
                 node="policy_check",
                 reason="Policy refused " + "; ".join(
                     f"{r.action_type}: {', '.join(r.reasons)}" for r in denied))
-        pending = [r for r in records if r.outcome == "needs_approval"]
-        if pending:
-            role = pending[0].required_role or "support_lead"
-            return Escalation(
-                queue=role, code="needs_approval", node="policy_check",
-                reason="Needs approval by " + "; ".join(
-                    f"{r.required_role} for {r.action_type} ({', '.join(r.reasons)})" for r in pending))
         return None
+
+    # Approvals ---------------------------------------------------------------------------
+
+    async def request_approval(self, state: CaseState) -> dict:
+        """Ask the required role for each proposal policy sent to a person, and park the ticket
+        in that role's queue. The drafted reply is stored so the approver can read it."""
+        pending = [p for p in state.proposals if p.outcome == "needs_approval"]
+        window = self.d.settings.approval_min_window_minutes
+        async with self.d.pool.connection() as conn, conn.transaction():
+            for p in pending:
+                cur = await conn.execute("SELECT 1 FROM support.approvals WHERE proposal_id = %s", [p.id])
+                if await cur.fetchone():
+                    continue   # asked already (this node re-ran after a crash)
+                await self._ask(conn, state, p, requested_by="copilot", window=window)
+            if not await self._has_draft(conn, state):
+                await self._store_draft(conn, state, status="draft", actor="request_approval")
+            roles = [p.required_role for p in pending]
+            await conn.execute(
+                "UPDATE support.tickets SET status = 'awaiting_approval', queue = %s, updated_at = now() "
+                "WHERE id = %s", [roles[0], state.ticket_id])
+            await conn.execute("UPDATE support.issues SET status = 'awaiting_approval', route = 'approval' "
+                               "WHERE id = %s", [state.issues[0].id])
+        return {"route": ["request_approval"], "approvals_pending": True}
+
+    async def _ask(self, conn: AsyncConnection, state: CaseState, p: ProposalRecord, *,
+                   requested_by: str, window: int) -> int:
+        # Expires with the ticket's SLA, but never sooner than the minimum window.
+        cur = await conn.execute(
+            "INSERT INTO support.approvals (proposal_id, ticket_id, run_id, required_role, payload_hash, "
+            "requested_by, expires_at) SELECT %s, %s, %s, %s, %s, %s, "
+            "greatest(t.sla_due_at, now() + make_interval(mins => %s)) FROM support.tickets t "
+            "WHERE t.id = %s RETURNING id, expires_at",
+            [p.id, state.ticket_id, state.run_id, p.required_role, p.payload_hash, requested_by,
+             window, state.ticket_id])
+        row = await cur.fetchone()
+        await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="request_approval",
+                           event_type="approval_requested", payload={
+                               "approval_id": row["id"], "proposal_id": p.id, "action_type": p.action_type,
+                               "params": p.params, "role": p.required_role, "reasons": p.reasons,
+                               "requested_by": requested_by, "expires_at": row["expires_at"].isoformat()})
+        return row["id"]
+
+    @staticmethod
+    async def _has_draft(conn: AsyncConnection, state: CaseState) -> bool:
+        cur = await conn.execute("SELECT 1 FROM support.drafts WHERE run_id = %s", [state.run_id])
+        return await cur.fetchone() is not None
+
+    async def await_approval(self, state: CaseState) -> dict:
+        """Pause. The checkpoint holds the run until a decision (or the SLA timer) resumes it;
+        what was decided is read from the approvals table, never from the resume payload."""
+        interrupt({"ticket_id": state.ticket_id,
+                   "waiting_on": [p.id for p in state.proposals if p.outcome == "needs_approval"]})
+        return {"route": ["await_approval"]}
+
+    async def review_approvals(self, state: CaseState) -> dict:
+        """Read every decision. Approved: it may run. Edited: the edit is a new proposal that goes
+        back through OPA. Rejected or expired: the case goes to a person. Still pending: wait."""
+        final: list[ProposalRecord] = []
+        outcomes: list[tuple[ProposalRecord, str, str]] = []
+        edited = False
+        for p in state.proposals:
+            record, status, note, was_edited = await self._follow(state, p)
+            final.append(record)
+            outcomes.append((record, status, note))
+            edited = edited or was_edited
+        notes = [n for _, _, n in outcomes if n]
+        update: dict[str, Any] = {"proposals": final, "route": ["review_approvals"],
+                                  "approval_notes": notes, "reply_needs_review": edited,
+                                  "approvals_pending": False}
+        stopped = [(r, st, n) for r, st, n in outcomes if st in ("rejected", "denied", "expired")]
+        if stopped:
+            r, st, _ = stopped[0]
+            code = {"rejected": "approval_rejected", "denied": "policy_denied",
+                    "expired": "approval_expired"}[st]
+            update["escalation"] = Escalation(
+                queue=_ACTION_QUEUE.get(r.action_type, "triage"), code=code, node="review_approvals",
+                reason="; ".join(n for _, _, n in stopped))
+        elif any(st == "pending" for _, st, _ in outcomes):
+            update["approvals_pending"] = True
+        return update
+
+    async def _follow(self, state: CaseState, p: ProposalRecord) -> tuple[ProposalRecord, str, str, bool]:
+        """Follow a proposal through its approvals (and edits) to where it stands now. A run that
+        paused again on an edit's own approval resumes holding the edited proposal."""
+        edited = p.edited_from is not None
+        for _ in range(10):   # an edit of an edit of ...: bounded, so a loop cannot hang a run
+            if p.outcome == "allow":
+                return p, "ok", "", edited
+            if p.outcome == "deny":
+                why = f"policy refused the edited {p.action_type}: {', '.join(p.reasons)}"
+                return p, "denied", why, edited
+            async with self.d.pool.connection() as conn:
+                cur = await conn.execute("SELECT * FROM support.approvals WHERE proposal_id = %s "
+                                         "ORDER BY id DESC LIMIT 1", [p.id])
+                a = await cur.fetchone()
+            if a is None or a["status"] == "pending":
+                return p, "pending", "", edited
+            who = a["decided_by"]
+            if a["status"] == "approved":
+                return (p.model_copy(update={"approval_id": a["id"]}), "ok",
+                        f"{who} approved {p.action_type}", edited)
+            if a["status"] == "rejected":
+                return p, "rejected", f"{who} rejected {p.action_type}: {a['comment']}", edited
+            if a["status"] == "expired":
+                return p, "expired", f"the approval for {p.action_type} expired unanswered", edited
+            # edited
+            edited = True
+            p = (await self._edited_record(a["edited_proposal_id"], p.id) if a["edited_proposal_id"]
+                 else await self._apply_edit(state, p, a))
+        return p, "rejected", f"{p.action_type} was edited too many times", edited
+
+    async def _edited_record(self, proposal_id: int, edited_from: int) -> ProposalRecord:
+        async with self.d.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT p.id, p.position, p.action_type, p.params, p.payload_hash, d.id AS decision_id, "
+                "d.outcome, d.required_role, d.reasons FROM support.proposals p "
+                "JOIN LATERAL (SELECT * FROM support.policy_decisions d WHERE d.proposal_id = p.id "
+                "ORDER BY d.id DESC LIMIT 1) d ON true WHERE p.id = %s", [proposal_id])
+            return ProposalRecord(**await cur.fetchone(), edited_from=edited_from)
+
+    async def _apply_edit(self, state: CaseState, original: ProposalRecord, approval: dict) -> ProposalRecord:
+        """An approver changed the action: it is a new proposal, decided by OPA on fresh facts.
+        If it still needs approval, someone other than the editor must give it."""
+        editor = approval["decided_by"]
+        async with self.d.pool.connection() as conn:
+            cur = await conn.execute("SELECT evidence_ids FROM support.proposals WHERE id = %s",
+                                     [original.id])
+            evidence_ids = (await cur.fetchone())["evidence_ids"]
+        proposal = _PROPOSAL.validate_python({
+            "type": original.action_type, **approval["edited_params"], "evidence_ids": evidence_ids,
+            "rationale": f"Edited by {editor}: {approval['comment'] or 'no comment'}"[:500]})
+        # The wait may have been long: decide on the account as it is now.
+        context = await self._load_context((state.ticket or {}).get("customer_id"), state.ticket_id)
+        facts = await policy_input(proposal, ticket=state.ticket or {}, issue=state.issues[0],
+                                   context=context, retrieved={e.chunk_id for e in state.evidence},
+                                   adapters=self.d.adapters)
+        decision = await self.d.policy.decide(facts)
+        async with self.d.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute("SELECT coalesce(max(position), 0) + 1 AS n FROM support.proposals "
+                                     "WHERE run_id = %s", [state.run_id])
+            position = (await cur.fetchone())["n"]
+            record = await self._record_proposal(conn, state, position, proposal, facts, decision,
+                                                 actor_type="person", actor_id=editor,
+                                                 edited_from=original.id)
+            await conn.execute("UPDATE support.approvals SET edited_proposal_id = %s WHERE id = %s",
+                               [record.id, approval["id"]])
+            if record.outcome == "needs_approval":
+                await self._ask(conn, state, record, requested_by=editor,
+                                window=self.d.settings.approval_min_window_minutes)
+                await conn.execute("UPDATE support.tickets SET queue = %s, updated_at = now() WHERE id = %s",
+                                   [record.required_role, state.ticket_id])
+        return record
 
     async def execute(self, state: CaseState) -> dict:
         """Run every allowed action through the executor. Re-running this node (after a crash)
@@ -473,43 +640,138 @@ class CaseNodes:
         return draft_id
 
     async def save_draft(self, state: CaseState) -> dict:
-        """A grounded reply that is not sent automatically: it waits for a person."""
+        """A grounded reply that is not sent automatically: it waits for a person. After an
+        approver changed an action, the actions have run but the reply must be revised."""
         issue = state.issues[0]
         async with self.d.pool.connection() as conn, conn.transaction():
             await self._store_draft(conn, state, status="draft", actor="save_draft")
+            if state.actions:
+                note = ("Actions done: " + "; ".join(f"{a.action_type}: {a.status}" for a in state.actions)
+                        + ". " + " ".join(f"{n}." for n in state.approval_notes)
+                        + (" An approver changed an action, so revise the drafted reply before sending."
+                           if state.reply_needs_review else ""))
+                await conn.execute(
+                    "INSERT INTO support.messages (ticket_id, direction, channel, author, body) "
+                    "VALUES (%s, 'internal', 'console', 'copilot', %s)", [state.ticket_id, note.strip()])
             await conn.execute("UPDATE support.issues SET status = 'draft_ready', route = 'draft' "
                                "WHERE id = %s", [issue.id])
             await conn.execute("UPDATE support.tickets SET status = 'draft_ready', updated_at = now() "
                                "WHERE id = %s", [state.ticket_id])
         return {"outcome": "draft_ready", "route": ["save_draft"]}
 
+    def _case_facts(self, state: CaseState) -> dict[str, Any]:
+        """What the code established, as plain data: the brief is written from this alone."""
+        esc = state.escalation
+        assert esc is not None
+        ticket = state.ticket or {}
+        customer = (state.context.customer if state.context else None) or {}
+        return {
+            "ticket": {"ref": ticket.get("ref"), "channel": ticket.get("channel"),
+                       "tier": ticket.get("tier"), "subject": ticket.get("subject")},
+            "customer": {"id": customer.get("id"), "name": customer.get("name"),
+                         "tier": customer.get("tier"), "account_status": customer.get("account_status")}
+            if customer else None,
+            "handed_to": esc.queue, "code": esc.code, "reason": esc.reason, "from_step": esc.node,
+            "issues": [{"category": i.category, "summary": i.summary} for i in state.issues],
+            "unavailable_systems": sorted(state.context.unavailable) if state.context else [],
+            "evidence": [e.chunk_id for e in state.evidence],
+            "grounding_problems": (state.grounding.reasons[:5]
+                                   if state.grounding and not state.grounding.passed else []),
+            "proposals": [{"action": p.action_type, "params": p.params, "policy": p.outcome,
+                           "required_role": p.required_role, "reasons": p.reasons}
+                          for p in state.proposals],
+            "approvals": state.approval_notes,
+            "actions": [{"action": a.action_type, "status": a.status, "error": a.error}
+                        for a in state.actions],
+            "draft_attached": self._keep_draft(state),
+        }
+
+    @staticmethod
+    def _keep_draft(state: CaseState) -> bool:
+        return (state.draft is not None and state.grounding is not None and state.grounding.passed
+                and not state.draft.cannot_answer)
+
+    @staticmethod
+    def _code_brief(facts: dict[str, Any]) -> CaseBrief:
+        """The brief written by code: used when the model is unavailable or unreliable."""
+        issues = facts["issues"]
+        what = issues[0]["summary"] if issues else "a ticket the copilot could not classify"
+        findings = []
+        if facts["customer"]:
+            c = facts["customer"]
+            findings.append(f"Customer {c['name']} ({c['id']}), {c['tier']} tier, "
+                            f"account {c['account_status']}")
+        if facts["unavailable_systems"]:
+            findings.append("Could not reach: " + ", ".join(facts["unavailable_systems"]))
+        findings += [f"Grounding: {g}" for g in facts["grounding_problems"][:3]]
+        if facts["evidence"]:
+            findings.append("Evidence: " + ", ".join(facts["evidence"][:5]))
+        taken = [f"Proposed {p['action']} {json.dumps(p['params'])}: policy {p['policy']}"
+                 + (f" ({p['required_role']})" if p["required_role"] else "")
+                 + (f", because {'; '.join(p['reasons'])}" if p["reasons"] else "")
+                 for p in facts["proposals"]]
+        taken += facts["approvals"]
+        taken += [f"{a['action']}: {a['status']}" + (f" ({a['error']})" if a["error"] else "")
+                  for a in facts["actions"]]
+        return CaseBrief(
+            summary=f"{what[:300]}. Handed to {facts['handed_to']} by {facts['from_step']}: "
+                    f"{facts['reason'][:400]}",
+            customer_request=what[:400],
+            findings=findings[:8], actions_taken=taken[:8],
+            needed_from_team=_NEEDED.get(facts["code"], "Review the case and reply to the customer.")[:400],
+            suggested_next_step=("Review the attached draft reply, correct it if needed, and send it."
+                                 if facts["draft_attached"] else
+                                 "Check the customer's records and reply to the customer."))
+
+    async def _write_brief(self, state: CaseState, facts: dict[str, Any]) -> tuple[CaseBrief, str | None]:
+        """A model-written brief, checked against the facts; the code's brief otherwise. The
+        brief never blocks an escalation."""
+        prompt = self.d.prompts["escalation"]
+        case = json.dumps(facts, indent=1, default=str)
+        user = f"<ticket>\n{state.customer_text}\n</ticket>\n\n<case>\n{case}\n</case>"
+        messages = [{"role": "system", "content": prompt.render()}, {"role": "user", "content": user}]
+        try:
+            result = await self.d.llm.call("escalation", messages, CaseBrief)
+        except StructuredOutputFailed as exc:
+            async with self.d.pool.connection() as conn, conn.transaction():
+                await self._record_calls(conn, state, "escalate", prompt.version, exc.calls)
+            return self._code_brief(facts), None
+        except ModelUnavailable as exc:
+            log.warning("ticket %s: brief model unavailable (%s); using the code's brief",
+                        state.ticket_id, exc)
+            return self._code_brief(facts), None
+        async with self.d.pool.connection() as conn, conn.transaction():
+            await self._record_calls(conn, state, "escalate", prompt.version, result.calls)
+        brief = result.value
+        known = amounts_in(json.dumps(facts, default=str)) | amounts_in(state.customer_text)
+        known |= {c for p in state.proposals for k, c in p.params.items() if k.endswith("_cents")}
+        text = " ".join([brief.summary, brief.customer_request, *brief.findings, *brief.actions_taken,
+                         brief.needed_from_team, brief.suggested_next_step])
+        if amounts_in(text) - known:
+            log.warning("ticket %s: brief states amounts not in the case; using the code's brief",
+                        state.ticket_id)
+            return self._code_brief(facts), None
+        return brief, result.model
+
     async def escalate(self, state: CaseState) -> dict:
         esc = state.escalation
         assert esc is not None
         ticket = state.ticket or {}
-        found = [f"Escalated by {esc.node}: {esc.reason}"]
-        if state.issues:
-            found.append("Issues: " + "; ".join(f"{i.category} ({i.summary})" for i in state.issues))
-        if state.context and state.context.unavailable:
-            found.append("Unavailable systems: " + ", ".join(sorted(state.context.unavailable)))
-        if state.evidence:
-            found.append("Evidence: " + ", ".join(e.chunk_id for e in state.evidence))
-        if state.grounding and not state.grounding.passed:
-            found.append("Grounding problems: " + "; ".join(state.grounding.reasons[:5]))
-        for p in state.proposals:
-            found.append(f"Proposal {p.action_type} {json.dumps(p.params)}: {p.outcome}"
-                         + (f" ({p.required_role})" if p.required_role else "")
-                         + f" because {'; '.join(p.reasons)}")
-        for a in state.actions:
-            found.append(f"Action {a.action_type}: {a.status}" + (f" ({a.error})" if a.error else ""))
-        keep_draft = (state.draft is not None and state.grounding is not None and state.grounding.passed
-                      and not state.draft.cannot_answer)
-        if keep_draft:
-            found.append("A grounded draft reply is attached for review.")
+        facts = self._case_facts(state)
+        brief, brief_model = await self._write_brief(state, facts)
+        note = "\n".join([f"Case brief ({esc.queue})", brief.summary,
+                           *(f"- {f}" for f in brief.findings),
+                           *(f"- Done: {a}" for a in brief.actions_taken),
+                           f"Needed: {brief.needed_from_team}", f"Next: {brief.suggested_next_step}"])
 
         async with self.d.pool.connection() as conn, conn.transaction():
-            if keep_draft:
+            if self._keep_draft(state) and not await self._has_draft(conn, state):
                 await self._store_draft(conn, state, status="draft", actor="escalate")
+            # Nothing may run from this case any more: withdraw approvals still open.
+            await conn.execute(
+                "UPDATE support.approvals SET status = 'expired', decided_by = 'escalation', "
+                "decided_at = now(), comment = 'withdrawn: the case was escalated' "
+                "WHERE ticket_id = %s AND status = 'pending'", [state.ticket_id])
             if esc.code == "security":
                 due = self.d.sla.due_at(ticket.get("tier", "unknown"), "urgent", ticket["created_at"])
                 await conn.execute(
@@ -522,15 +784,44 @@ class CaseNodes:
             await conn.execute(
                 "UPDATE support.issues SET status = 'escalated', route = %s WHERE run_id = %s",
                 [esc.code, state.run_id])
+            cur = await conn.execute(
+                "INSERT INTO support.case_briefs "
+                "(ticket_id, run_id, queue, brief, facts, model, prompt_version) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                [state.ticket_id, state.run_id, esc.queue, Jsonb(brief.model_dump()),
+                 Jsonb(json.loads(json.dumps(facts, default=str))), brief_model,
+                 self.d.prompts["escalation"].version if brief_model else None])
+            brief_id = (await cur.fetchone())["id"]
             await conn.execute(
                 "INSERT INTO support.messages (ticket_id, direction, channel, author, body) "
-                "VALUES (%s, 'internal', 'console', 'copilot', %s)",
-                [state.ticket_id, "\n".join(found)])
+                "VALUES (%s, 'internal', 'console', 'copilot', %s)", [state.ticket_id, note])
             await audit.record(conn, ticket_id=state.ticket_id, actor_type="node", actor_id="escalate",
                                event_type="escalated", payload={
                                    "queue": esc.queue, "code": esc.code, "reason": esc.reason,
-                                   "from_node": esc.node, "run_id": state.run_id})
+                                   "from_node": esc.node, "run_id": state.run_id,
+                                   "brief_id": brief_id, "brief_model": brief_model})
         return {"outcome": "escalated", "route": ["escalate"]}
+
+
+# What the receiving team is asked to do, by escalation code.
+_NEEDED = {
+    "security": "Investigate as a security case before anything else is done on the account.",
+    "policy_denied": "Policy refused the proposed action. Decide whether another fix applies, and reply.",
+    "approval_rejected": "An approver rejected the proposed action. Reply to the customer with the outcome.",
+    "approval_expired": "Nobody decided the approval in time. Decide on the action and reply.",
+    "action_failed": "The action failed in the company system. Fix it there and reply.",
+    "not_authorised": "An action was not authorised at execution. Check the case before acting.",
+    "grounding_failed": "The draft could not be grounded in the records. Write the reply.",
+    "not_covered": "The help center does not cover this question. Answer it, and consider an article.",
+    "multi_issue": "The ticket raises several issues. Handle each one.",
+    "low_confidence": "The copilot was unsure of the category. Classify the ticket and handle it.",
+    "customer_not_identified": "The sender is not a known contact. Confirm who they are before account work.",
+    "system_unavailable": "A company system needed for this case was down. Check it and reply.",
+    "weak_evidence": "No help-center article clearly answers this. Answer it directly.",
+    "category_rule": "This category always goes to your team. Handle the ticket.",
+    "resolution_failed": "The copilot could not produce a valid draft. Write the reply.",
+    "triage_failed": "The copilot could not classify the ticket. Classify and handle it.",
+}
 
 
 # Which team handles a refused or failed action of each type.

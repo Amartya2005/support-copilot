@@ -16,6 +16,7 @@ x-app: &app
     LLM_BASE_URL: http://ollama:11434
     RERANKER_URL: http://reranker:80
     OPA_URL: http://opa:8181
+    JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (see .env.example)}
   depends_on:
     migrate:
       condition: service_completed_successfully

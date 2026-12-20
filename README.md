@@ -13,8 +13,8 @@ This repository follows its build order.
 | 1. Foundations | Compose stack, Postgres schemas, simulated systems with seeded data, append-only audit log, intake API | **done** |
 | 2. Read-only happy path | LangGraph: triage, customer context, hybrid retrieval, cited draft, grounding check | **done** |
 | 3. Actions and policy | Typed proposals, OPA rules with tests, idempotent executor, auto-resolution | **done** |
-| 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | next |
-| 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | |
+| 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | **done** |
+| 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | next |
 | 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | |
 | 7. Proof | Evaluation set, injection tests, threshold tuning, recorded demo | |
 
@@ -147,8 +147,63 @@ the **executor**.
   "I have refunded…", grounded like any draft) is sent, an internal note lists the actions,
   and the ticket is resolved with `resolution_kind = auto`. Turn it off with
   `auto_resolution.enabled: false` in `config/routing.yaml`: allowed actions then wait as a
-  draft. Needs-approval cases are escalated to the approver role's queue for now;
-  milestone 4 adds the approval inbox and resumes the paused run.
+  draft. Needs-approval cases pause for a person (milestone 4, below).
+
+## What milestone 4 adds
+
+A case that needs a person's approval now **pauses** instead of escalating, and picks up where
+it stopped once someone decides.
+
+```
+… → policy_check ─ needs approval ─→ request_approval → await_approval ⏸ interrupt()
+                                                              │  (a person decides in the inbox)
+                                                              ▼
+                                         review_approvals ─┬─ approved / edit allowed ─→ execute → respond
+                                                           ├─ still waiting ───────────→ await_approval ⏸
+                                                           └─ rejected / denied / expired → escalate (+ case brief)
+```
+
+- **The pause lives in Postgres.** `await_approval` calls LangGraph's `interrupt()`. The run is
+  marked `waiting`, the ticket `awaiting_approval`, and the worker is free. A decision queues a
+  `resume_ticket` job in the same transaction. The job resumes the checkpoint with
+  `Command(resume=…)`, so nothing before the pause runs again, even on another worker after a
+  restart. Checkpoints only rebuild our own state models (an explicit msgpack allowlist).
+- **Approvals** (`copilot/approvals.py`, `0008_approvals_and_staff.sql`): each approval has a
+  required role, the proposal's payload hash, the requester, and an expiry of the ticket's SLA
+  or at least `APPROVAL_MIN_WINDOW_MINUTES` (60) from now. A person can **approve**,
+  **reject** (a comment is required), or **edit** the parameters. Rules enforced in code:
+  - the decider must hold the role;
+  - the requester cannot approve their own request;
+  - a decision is final, and an expired approval cannot be decided.
+
+  A database trigger also refuses rewriting or deleting a decided approval and changing its
+  hash, role or requester. There is at most one pending approval per proposal.
+- **Edits go back through policy.** An edit becomes a new proposal. It is decided by OPA on the
+  account as it is *now* (fresh facts, not the ones from before the wait) and audited as
+  proposed by the editor. If it is allowed, it runs. If it still needs approval, the editor is
+  its requester, so someone else must approve it. If it is denied, the case escalates. After an
+  edit the reply is not sent automatically: it is left as a draft with a note to revise it.
+- **Unanswered approvals escalate.** The periodic `expire_approvals` task (every 5 minutes)
+  hands an expired approval to `APPROVAL_ESCALATION_ROLE` (`manager`) once, with the same
+  hash and requester, and moves the ticket to that queue. If that one also expires, the run
+  wakes up and escalates with `approval_expired`. Escalating for any reason withdraws pending
+  approvals.
+- **Case briefs.** Every escalation now writes a brief for the receiving team (summary, what the
+  customer asked, findings, actions taken, what is needed, suggested next step). It is written by
+  the 9B model from a fact sheet built by code (`prompts/brief.v1.md`, model role
+  `escalation`) and stored in `support.case_briefs` with the facts. If the model fails, is
+  unreachable, or states an amount that is not in the facts, the code writes the brief
+  instead (`model` is then null). A brief never blocks an escalation.
+- **Staff sign-in and roles.** Staff live in `support.staff` with scrypt password hashes and
+  roles: `agent`, `support_lead`, `billing_approver`, `account_manager`, `incident_manager`,
+  `security`, `manager`. `POST /v1/auth/token` returns an HS256 JWT signed with `JWT_SECRET`
+  (8 hours). Every `/v1/tickets` and `/v1/approvals` route needs it; intake stays public. In
+  production, swap this for Keycloak (or any OIDC provider) and map its groups to the same
+  roles.
+- **The approval inbox** at http://localhost:8000/inbox is a single page with no build step.
+  After sign-in it shows only the approvals for your roles, oldest first. Each card shows the
+  proposal, the policy's reasons, the exact facts OPA saw, the cited evidence, and the reply
+  that will be sent. The React console comes in milestone 6.
 
 ## Run it with Docker Compose
 
@@ -156,6 +211,7 @@ the **executor**.
 cp .env.example .env            # then change the passwords
 docker compose up -d --build    # postgres, migrate, api, worker, mock-systems, opa, ollama, reranker, mailpit
 docker compose run --rm migrate copilot seed
+docker compose run --rm migrate copilot seed-staff   # demo staff for each role (asks for a password)
 docker compose exec ollama ollama pull qwen3.5:4b
 docker compose exec ollama ollama pull qwen3.5:9b
 docker compose exec ollama ollama pull bge-m3
@@ -178,6 +234,8 @@ createdb copilot                      # owned by a superuser such as copilot_own
 export OWNER_DATABASE_URL=postgresql://copilot_owner:owner@localhost:5432/copilot
 uv run copilot migrate
 uv run copilot seed
+uv run copilot seed-staff             # demo staff for each role; prompts for one shared password
+export JWT_SECRET=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
 uv run uvicorn copilot.mock_systems.app:app --port 8100 &
 uv run uvicorn copilot.api.main:app --port 8000 &
 ollama pull qwen3.5:4b && ollama pull qwen3.5:9b && ollama pull bge-m3
@@ -189,7 +247,8 @@ uv run procrastinate --app=copilot.queue.app worker --queues=tickets,maintenance
 ```
 
 `uv run copilot run-ticket <id>` runs the graph for one ticket in the foreground, without
-the worker, which is handy for debugging.
+the worker, which is handy for debugging. Add real staff with
+`uv run copilot add-staff --email … --name … --roles agent,billing_approver --password-env VAR`.
 
 ## Try the worked example
 
@@ -199,8 +258,10 @@ curl -s -XPOST localhost:8000/v1/intake/web-form -H 'content-type: application/j
   "subject": "Charged twice, no access",
   "message": "I was charged twice this month and my team cannot access the dashboard"}'
 
-curl -s localhost:8000/v1/tickets/T-000001          # status resolved, reply sent, refund made
-curl -s localhost:8000/v1/tickets/T-000001/audit    # received → … → proposed → policy_decided → executed → resolved
+TOKEN=$(curl -s -XPOST localhost:8000/v1/auth/token -H 'content-type: application/json' \
+  -d '{"email": "ana.agent@copilot.example", "password": "<the seed-staff password>"}' | jq -r .access_token)
+curl -s localhost:8000/v1/tickets/T-000001 -H "authorization: Bearer $TOKEN"        # resolved, reply sent, refund made
+curl -s localhost:8000/v1/tickets/T-000001/audit -H "authorization: Bearer $TOKEN"  # received → … → executed → resolved
 ```
 
 The ticket shows Business tier (looked up in the CRM), English, and an SLA 8 hours out. The
@@ -212,6 +273,12 @@ charge and the access problem), so triage will normally split it, and until mile
 escalated as multi-issue; send only the billing sentence to see it auto-resolved. Send the same
 message from the other scenario customers below to see each approval and refusal. Ask Maya's
 refund a second time and policy refuses it: the charge is already refunded.
+
+To see an approval, send the same billing sentence from `liam.novak@globex.example`
+(Enterprise). The run pauses. Sign in to http://localhost:8000/inbox as
+`bianca.billing@copilot.example` and approve, reject, or edit the amount. The worker resumes the
+run: the refund is made and the reply sent, or the case is escalated to billing with a case
+brief.
 Seeded scenario customers:
 
 | Scenario | Contact | Planted state |
@@ -280,6 +347,22 @@ The executor tests cover double runs, a billing outage mid-write, `already_done`
 writes, incidents, no allow, a hash mismatch, expired and valid approvals, and the
 database refusing unauthorised or altered actions and rewrites.
 
+Milestone 4 tests (`tests/test_approvals.py`) post decisions through the HTTP API as signed-in
+staff and resume the paused run. They cover:
+- approve → resume → refund and resolve;
+- reject (comment required) → escalation with a case brief;
+- an edit within policy that runs and leaves the reply for review;
+- an edit that still needs approval, which the editor cannot approve;
+- an edit that policy refuses;
+- invalid edits;
+- role filtering and 401/403/404;
+- decisions being final, and the approval trigger;
+- a change made by hand while waiting (`already_done`);
+- resuming on a fresh worker without re-running the models;
+- expiry → manager → escalation;
+- model-written, fallback and invented-amount briefs;
+- sign-in, wrong passwords, tampered tokens and deactivated staff.
+
 ## Layout
 
 ```
@@ -298,13 +381,16 @@ src/copilot/
   graph/                     LangGraph case graph: state, nodes, routing, grounding, runner
   kb/                        knowledge ingestion and hybrid search
   llm/                       model clients (Ollama, OpenAI-compatible, TEI) and typed calls
-  api/main.py                FastAPI: intake and ticket/audit read endpoints
+  api/main.py                FastAPI: intake, sign-in, tickets, audit, approvals; serves the inbox
+  api/static/inbox.html      the approval inbox (one page, no build step)
+  approvals.py               approval decisions, the inbox query, expiry and escalation to a manager
+  auth.py                    staff accounts, scrypt passwords, JWT signing, roles
   intake/                    canonical tickets, threading, language, SLA
   mock_systems/              simulated CRM, billing, subs, entitlements + fault injection
   policy/client.py           OPA client (fails closed) and policy version hash
   audit.py                   audit writer and chain verification
   queue.py                   Procrastinate app and in-transaction defer
   seed.py                    deterministic synthetic world with planted scenarios
-  worker/tasks.py            process_ticket (runs the case graph), nightly audit and action integrity check
+  worker/tasks.py            process_ticket and resume_ticket (run the case graph), approval expiry, nightly integrity checks
 tests/
 ```

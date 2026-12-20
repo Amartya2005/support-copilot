@@ -120,7 +120,39 @@ async def api(settings: Settings, systems) -> AsyncIterator[httpx.AsyncClient]:
     async with LifespanManager(app) as manager:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=manager.app),
                                      base_url="http://api") as client:
+            # Signed in as an agent; tests that need no or other credentials use `sign_in`.
+            email, password = make_staff(settings, ["agent"])
+            client.headers["authorization"] = await bearer(client, email, password)
             yield client
+
+
+STAFF_PASSWORD = "correct horse battery"
+
+
+def make_staff(settings: Settings, roles: list[str], name: str = "Test Person") -> tuple[str, str]:
+    """A new staff account with these roles; returns (email, password)."""
+    from copilot.auth import add_staff_sync
+
+    email = unique_email("staff")
+    with psycopg.connect(settings.owner_database_url, row_factory=dict_row) as conn:
+        add_staff_sync(conn, email=email, name=name, roles=roles, password=STAFF_PASSWORD)
+    return email, STAFF_PASSWORD
+
+
+async def bearer(client: httpx.AsyncClient, email: str, password: str) -> str:
+    r = await client.post("/v1/auth/token", json={"email": email, "password": password},
+                          headers={"authorization": ""})
+    assert r.status_code == 200, r.text
+    return f"Bearer {r.json()['access_token']}"
+
+
+@pytest.fixture
+def sign_in(api, settings):
+    """sign_in(["billing_approver"]) -> (email, headers) for a new staff member."""
+    async def make(roles: list[str]) -> tuple[str, dict]:
+        email, password = make_staff(settings, roles)
+        return email, {"authorization": await bearer(api, email, password)}
+    return make
 
 
 @pytest.fixture(scope="session")
@@ -187,8 +219,8 @@ async def policy(opa_url, settings):
 
 @pytest.fixture
 async def chat():
-    from tests.fakes import ScriptedChat
-    return ScriptedChat()
+    from tests.fakes import ScriptedChat, default_briefs
+    return ScriptedChat(on_empty=default_briefs)
 
 
 @pytest.fixture
@@ -199,7 +231,7 @@ async def runner(settings, systems, kb, chat, policy):
     from copilot.adapters import build_adapters
     from copilot.db import open_pool
     from copilot.graph.deps import Deps, load_prompts
-    from copilot.graph.runner import CaseRunner
+    from copilot.graph.runner import CaseRunner, checkpoint_serde
     from copilot.intake.sla import SlaPolicy
     from copilot.llm.config import ModelsConfig, RoutingConfig
     from copilot.llm.structured import StructuredLLM
@@ -219,6 +251,6 @@ async def runner(settings, systems, kb, chat, policy):
         prompts=load_prompts(settings.prompts_dir),
         policy=policy,
     )
-    async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
+    async with AsyncPostgresSaver.from_conn_string(settings.database_url, serde=checkpoint_serde()) as saver:
         yield CaseRunner(deps, saver)
     await deps.aclose()

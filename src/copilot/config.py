@@ -63,6 +63,16 @@ class Settings(BaseSettings):
     opa_url: str = "http://localhost:8181"
     policy_dir: Path = PROJECT_ROOT / "policies" / "copilot"
 
+    # Staff sign-in (milestone 4). Tokens are HS256 JWTs signed with jwt_secret. Unset, the
+    # API makes a random secret at start-up: safe, but tokens die with the process and several
+    # API processes would not accept each other's tokens. Set it (32+ random bytes) to run.
+    jwt_secret: str | None = None
+    jwt_ttl_minutes: int = 480
+    # Approvals expire with the ticket's SLA, but never sooner than this after they are asked.
+    approval_min_window_minutes: int = 60
+    # Who is asked when an approval expires unanswered.
+    approval_escalation_role: str = "manager"
+
     # Worker.
     worker_queue: str = "tickets"
 

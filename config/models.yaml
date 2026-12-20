@@ -23,6 +23,15 @@ roles:
     temperature: 0
     think: true
     max_tokens: 4096
+  # Writes the case brief when a ticket is handed to a team. Summarising facts the code
+  # already established: no thinking needed; the small model is the fallback, and if both
+  # fail the brief is written by code.
+  escalation:
+    model: qwen3.5:9b
+    fallback: qwen3.5:4b
+    temperature: 0
+    think: false
+    max_tokens: 1536
 
 embeddings:
   model: bge-m3

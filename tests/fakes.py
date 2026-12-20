@@ -53,20 +53,30 @@ Response = str | Callable[[list[dict]], str] | Exception
 
 
 class ScriptedChat:
-    def __init__(self, script: dict[str, list[Response]] | None = None) -> None:
+    def __init__(self, script: dict[str, list[Response]] | None = None,
+                 on_empty: Callable[[str, list[dict]], str | None] | None = None) -> None:
         self.script: dict[str, list[Response]] = defaultdict(list, script or {})
         self.calls: list[tuple[str, list[dict]]] = []
+        # Answers a call nobody scripted (e.g. the escalation brief), or None to fail the test.
+        self.on_empty = on_empty
 
     def add(self, model: str, *responses: Response) -> None:
         self.script[model].extend(responses)
 
     def models_called(self) -> list[str]:
-        return [m for m, _ in self.calls]
+        """Models asked for triage and drafting, in order (escalation briefs left out)."""
+        return [m for m, msgs in self.calls if not is_brief_call(msgs)]
+
+    def brief_calls(self) -> list[tuple[str, list[dict]]]:
+        return [(m, msgs) for m, msgs in self.calls if is_brief_call(msgs)]
 
     async def complete(self, *, model, messages, schema, temperature, think, max_tokens) -> Completion:
         self.calls.append((model, messages))
         if not self.script[model]:
-            raise AssertionError(f"unscripted call to {model}")
+            text = self.on_empty(model, messages) if self.on_empty else None
+            if text is None:
+                raise AssertionError(f"unscripted call to {model}")
+            return Completion(text=text, input_tokens=1, output_tokens=1, duration_ms=1)
         item = self.script[model].pop(0)
         if isinstance(item, Exception):
             raise item
@@ -184,5 +194,45 @@ def mfa_reply(user_email: str):
             "cannot_answer": False,
             "proposals": [{"type": "reset_mfa", "user_email": user_email, "evidence_ids": [cite],
                            "rationale": "The user is locked out and the requester administers the account."}],
+        })
+    return respond
+
+
+def is_brief_call(messages: list[dict]) -> bool:
+    return messages[0]["content"].startswith("You write the case brief")
+
+
+def brief_reply(messages: list[dict]) -> str:
+    """A plain brief built from the <case> block, as a model would."""
+    case = json.loads(section(messages[1]["content"], "case"))
+    return json.dumps({
+        "summary": f"Ticket {case['ticket']['ref']} handed to {case['handed_to']}: {case['reason'][:300]}",
+        "customer_request": (case["issues"][0]["summary"] if case["issues"] else "unclear")[:300],
+        "findings": [f"Evidence: {e}" for e in case["evidence"][:3]],
+        "actions_taken": [str(a) for a in case["approvals"][:3]],
+        "needed_from_team": "Decide and reply.",
+        "suggested_next_step": "Read the brief and reply to the customer.",
+    })
+
+
+def default_briefs(model: str, messages: list[dict]) -> str | None:
+    return brief_reply(messages) if is_brief_call(messages) else None
+
+
+def credit_reply(amount_cents: int):
+    """A reply proposing a goodwill credit. The reply names no amount (none is in the records),
+    so an approver's edit to the amount leaves the reply true."""
+    def respond(messages: list[dict]) -> str:
+        ids = evidence_ids(messages)
+        policy = next((i for i in ids if i.startswith("policies/refund-policy")), ids[0])
+        return json.dumps({
+            "reply": "Thanks for getting in touch, and sorry for the trouble. Goodwill credits for "
+                     f"service problems are issued as account credit [{policy}]. I have added a credit "
+                     "to your account.",
+            "internal_note": "Goodwill credit proposed.",
+            "cannot_answer": False,
+            "proposals": [{"type": "issue_credit", "amount_cents": amount_cents,
+                           "reason": "goodwill for service problems", "evidence_ids": [policy],
+                           "rationale": "The customer was affected by a service problem."}],
         })
     return respond

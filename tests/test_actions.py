@@ -114,29 +114,35 @@ async def test_auto_resolution_switched_off_keeps_a_draft(api, runner, chat, own
     (dict(amount_cents=90000), "billing_approver", "above the $500.00 auto-refund limit"),
     (dict(refund_days_ago=30), "billing_approver", "(within 90 days)"),
 ])
-async def test_refunds_that_need_approval_are_escalated(api, runner, chat, owner, app_conn,
-                                                         setup, role, reason):
+async def test_refunds_that_need_approval_wait_for_the_approver(api, runner, chat, owner, app_conn,
+                                                                setup, role, reason):
     s = build_customer(owner, **setup)
     tid = await refund_case(api, chat, s)
 
     result = await runner.run(tid)
 
-    assert result["outcome"] == "escalated", result
-    assert result["route"][-2:] == ["policy_check", "escalate"]
+    assert result["outcome"] == "awaiting_approval", result
+    # await_approval paused before it could return, so the route ends at request_approval.
+    assert result["route"][-2:] == ["policy_check", "request_approval"]
     [d] = decisions(app_conn, tid)
     assert d["outcome"] == "needs_approval" and d["required_role"] == role
     assert any(reason in r for r in d["reasons"]), d["reasons"]
     t = ticket(app_conn, tid)
-    assert t["status"] == "escalated" and t["queue"] == d["required_role"]
+    assert t["status"] == "awaiting_approval" and t["queue"] == role
+    run = app_conn.execute("SELECT status FROM support.case_runs WHERE ticket_id = %s", [tid]).fetchone()
+    assert run["status"] == "waiting"
+    [a] = app_conn.execute("SELECT * FROM support.approvals WHERE ticket_id = %s", [tid]).fetchall()
+    assert a["status"] == "pending" and a["required_role"] == role and a["requested_by"] == "copilot"
+    assert a["expires_at"] >= t["sla_due_at"]
     assert refunds(owner, s.extra_charge_id) == []
     assert app_conn.execute("SELECT count(*) AS n FROM support.actions WHERE ticket_id = %s",
                             [tid]).fetchone()["n"] == 0
-    # The person who picks it up gets the grounded draft and the decision.
+    # The approver reads the grounded draft that would be sent.
     draft = app_conn.execute("SELECT status FROM support.drafts WHERE ticket_id = %s", [tid]).fetchone()
     assert draft["status"] == "draft"
-    note = app_conn.execute("SELECT body FROM support.messages WHERE ticket_id = %s AND "
-                            "direction = 'internal'", [tid]).fetchone()["body"]
-    assert "needs_approval" in note and d["required_role"] in note
+    assert "approval_requested" in [e["event_type"] for e in events(app_conn, tid)]
+    # A new job for the same ticket leaves the paused run alone.
+    assert (await runner.run(tid)) == {"skipped": "awaiting_approval"}
 
 
 @pytest.mark.parametrize(("setup", "reason"), [
@@ -211,7 +217,7 @@ async def test_mfa_reset_always_needs_a_support_lead(api, runner, chat, owner, a
     chat.add(TRIAGE, triage_json("access_problem", "access", query="reset mfa lost device locked"))
     chat.add(RESOLUTION, mfa_reply(s.users[1]))
 
-    assert (await runner.run(tid))["outcome"] == "escalated"
+    assert (await runner.run(tid))["outcome"] == "awaiting_approval"
     [d] = decisions(app_conn, tid)
     assert d["outcome"] == "needs_approval" and d["required_role"] == "support_lead"
     assert ticket(app_conn, tid)["queue"] == "support_lead"

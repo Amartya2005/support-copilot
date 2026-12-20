@@ -97,6 +97,10 @@ class ProposalRecord(BaseModel):
     outcome: Literal["allow", "needs_approval", "deny"]
     required_role: str | None
     reasons: list[str]
+    # Set once a person approved it (the executor checks the approval itself).
+    approval_id: int | None = None
+    # The proposal a person's edit replaced, if this one is an edit.
+    edited_from: int | None = None
 
 
 class ActionRecord(BaseModel):
@@ -124,6 +128,23 @@ class CaseState(BaseModel):
     grounding_attempts: int = 0
     proposals: list[ProposalRecord] = Field(default_factory=list)
     actions: list[ActionRecord] = Field(default_factory=list)
+    # Approvals (milestone 4): still waiting on a person, and whether a person changed an
+    # action, in which case the drafted reply no longer matches and a person sends it.
+    approvals_pending: bool = False
+    reply_needs_review: bool = False
+    approval_notes: list[str] = Field(default_factory=list)
     escalation: Escalation | None = None
     outcome: Literal["draft_ready", "escalated", "resolved"] | None = None
     route: Annotated[list[str], operator.add] = Field(default_factory=list)
+
+
+class CaseBrief(BaseModel):
+    """What the receiving team reads first when a case is escalated."""
+    summary: str = Field(max_length=800, description="Two or three sentences: who, what, why it is here.")
+    customer_request: str = Field(max_length=400, description="What the customer is asking for.")
+    findings: list[str] = Field(default_factory=list, max_length=8,
+                                description="Facts found in the records and evidence.")
+    actions_taken: list[str] = Field(default_factory=list, max_length=8,
+                                     description="What the copilot already did or proposed, and the outcome.")
+    needed_from_team: str = Field(max_length=400, description="The decision or work this team must do.")
+    suggested_next_step: str = Field(max_length=400)

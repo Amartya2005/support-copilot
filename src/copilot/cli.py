@@ -1,4 +1,4 @@
-"""Command line: copilot migrate | seed | ingest | verify-audit | run-ticket"""
+"""Command line: copilot migrate | seed | seed-staff | add-staff | ingest | verify-audit | run-ticket"""
 
 from __future__ import annotations
 
@@ -31,6 +31,37 @@ def _seed(args: argparse.Namespace) -> int:
     print("\nscenario customers (use these emails in the demo):")
     for key, c in result.scenarios.items():
         print(f"  {key:<22} {c['customer_id']:<8} {c['tier']:<11} {c['contacts'][0]}")
+    return 0
+
+
+def _password(args: argparse.Namespace) -> str:
+    import getpass
+    import os
+
+    password = os.environ.get(args.password_env) if args.password_env else None
+    return password or getpass.getpass("Password for the account(s): ")
+
+
+def _add_staff(args: argparse.Namespace) -> int:
+    from copilot.auth import add_staff_sync
+
+    roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+    with psycopg.connect(get_settings().owner_database_url, row_factory=dict_row) as conn:
+        staff_id = add_staff_sync(conn, email=args.email, name=args.name, roles=roles,
+                                  password=_password(args))
+    print(f"staff {staff_id}: {args.email} ({', '.join(roles)})")
+    return 0
+
+
+def _seed_staff(args: argparse.Namespace) -> int:
+    """Demo approvers, one or more per role, all with the password you give."""
+    from copilot.auth import DEMO_STAFF, add_staff_sync
+
+    password = _password(args)
+    with psycopg.connect(get_settings().owner_database_url, row_factory=dict_row) as conn:
+        for email, name, roles in DEMO_STAFF:
+            add_staff_sync(conn, email=email, name=name, roles=roles, password=password)
+            print(f"  {email:<34} {', '.join(roles)}")
     return 0
 
 
@@ -104,6 +135,19 @@ def main(argv: list[str] | None = None) -> int:
     seed.add_argument("--customers", type=int, default=300)
     seed.add_argument("--seed", type=int, default=42)
     seed.set_defaults(fn=_seed)
+
+    add_staff = sub.add_parser("add-staff", help="create or update a staff account")
+    add_staff.add_argument("--email", required=True)
+    add_staff.add_argument("--name", required=True)
+    add_staff.add_argument("--roles", required=True, help="comma-separated, e.g. agent,billing_approver")
+    add_staff.add_argument("--password-env", help="read the password from this environment variable "
+                                                  "(default: prompt)")
+    add_staff.set_defaults(fn=_add_staff)
+
+    seed_staff = sub.add_parser("seed-staff", help="create the demo staff accounts (one per role)")
+    seed_staff.add_argument("--password-env", help="read the password from this environment variable "
+                                                   "(default: prompt)")
+    seed_staff.set_defaults(fn=_seed_staff)
 
     ingest = sub.add_parser("ingest", help="index knowledge/ and the triage examples")
     ingest.add_argument("--force", action="store_true", help="re-embed every document")

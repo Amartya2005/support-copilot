@@ -4,6 +4,11 @@ thread per run, checkpointed to Postgres after every node.
 A run that crashes (worker killed, model server down) stays 'started'; the job's retry
 resumes the same thread from its last checkpoint, so finished nodes, and their audit events
 and model calls, are not repeated.
+
+A run that needs approval pauses on interrupt() and is marked 'waiting'. A decision (or the
+SLA timer) enqueues `resume_ticket`, which continues the same thread with Command(resume=...).
+The pause is tied to node names: never rename a node while runs may be waiting on it, and
+bump GRAPH_VERSION with any change to the graph's shape.
 """
 
 from __future__ import annotations
@@ -11,15 +16,29 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.types import Command
+from pydantic import BaseModel
+
 from copilot import audit
+from copilot.graph import state as _state
 from copilot.graph.build import build_graph
 from copilot.graph.deps import Deps
 from copilot.graph.nodes import CaseNodes
 from copilot.graph.state import CaseState
+from copilot.kb.search import Evidence, Retrieval
 
 log = logging.getLogger(__name__)
 
-GRAPH_VERSION = "m3.1"
+
+def checkpoint_serde() -> JsonPlusSerializer:
+    """Checkpoints rebuild only our own state models (and LangGraph's safe built-ins). A paused
+    run lives in its checkpoint, so the allowlist is explicit rather than "anything"."""
+    models = [m for m in vars(_state).values()
+              if isinstance(m, type) and issubclass(m, BaseModel) and m.__module__ == _state.__name__]
+    return JsonPlusSerializer(allowed_msgpack_modules=[*models, Evidence, Retrieval])
+
+GRAPH_VERSION = "m4.1"
 # A person owns these tickets now, or they are finished: the copilot does not touch them.
 SKIP_STATUSES = {"escalated", "awaiting_approval", "resolved", "closed"}
 
@@ -69,15 +88,37 @@ class CaseRunner:
         if "skipped" in run:
             log.info("ticket %s skipped: %s", ticket_id, run["skipped"])
             return run
+        return await self._drive(ticket_id, run)
+
+    async def resume(self, ticket_id: int) -> dict[str, Any]:
+        """Wake the run waiting on an approval. A run already 'started' is one a crash
+        interrupted mid-resume: it is continued the same way."""
+        async with self.deps.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                "SELECT id, thread_id, status FROM support.case_runs WHERE ticket_id = %s "
+                "AND status IN ('waiting', 'started') FOR UPDATE", [ticket_id])
+            row = await cur.fetchone()
+            if row is None:
+                return {"skipped": "no paused run"}
+            await conn.execute("UPDATE support.case_runs SET status = 'started' WHERE id = %s", [row["id"]])
+        return await self._drive(ticket_id, {"run_id": row["id"], "thread_id": row["thread_id"],
+                                             "resumed": True})
+
+    async def _drive(self, ticket_id: int, run: dict[str, Any]) -> dict[str, Any]:
         config = {"configurable": {"thread_id": run["thread_id"]}}
-        graph_input: CaseState | None = CaseState(ticket_id=ticket_id, run_id=run["run_id"])
-        if run["resumed"]:
-            snapshot = await self.graph.aget_state(config)
-            if snapshot.values:
+        graph_input: Any = CaseState(ticket_id=ticket_id, run_id=run["run_id"])
+        snapshot = await self.graph.aget_state(config)
+        if snapshot.values:
+            if not snapshot.next:
+                graph_input = None   # finished before the run row was closed
+            elif any(t.interrupts for t in snapshot.tasks):
+                # Paused for approval: the decisions are in the database; this only wakes it.
+                graph_input = Command(resume={"ticket_id": ticket_id})
+            else:
                 graph_input = None   # continue from the last checkpoint
         try:
             if graph_input is None and not snapshot.next:
-                values = snapshot.values     # finished before the run row was closed
+                values = snapshot.values
             else:
                 values = await self.graph.ainvoke(graph_input, config)
         except Exception as exc:
@@ -86,6 +127,15 @@ class CaseRunner:
                 await conn.execute("UPDATE support.case_runs SET error = %s WHERE id = %s",
                                    [f"{exc.__class__.__name__}: {exc}"[:2000], run["run_id"]])
             raise
+        after = await self.graph.aget_state(config)
+        if after.next:
+            async with self.deps.pool.connection() as conn:
+                await conn.execute("UPDATE support.case_runs SET status = 'waiting', error = NULL "
+                                   "WHERE id = %s", [run["run_id"]])
+            return {"run_id": run["run_id"], "thread_id": run["thread_id"],
+                    "outcome": "awaiting_approval", "resumed": run["resumed"],
+                    "route": after.values.get("route", [])}
+        values = after.values or values
         outcome = values.get("outcome")
         async with self.deps.pool.connection() as conn:
             await conn.execute(
@@ -99,11 +149,15 @@ class CaseRunner:
         async with self.deps.pool.connection() as conn, conn.transaction():
             await conn.execute(
                 "UPDATE support.case_runs SET status = 'failed', error = %s, finished_at = now() "
-                "WHERE ticket_id = %s AND status = 'started'", [error[:2000], ticket_id])
+                "WHERE ticket_id = %s AND status IN ('started', 'waiting')", [error[:2000], ticket_id])
+            await conn.execute(
+                "UPDATE support.approvals SET status = 'expired', decided_by = 'worker', decided_at = now(), "
+                "comment = 'withdrawn: the case run failed' WHERE ticket_id = %s AND status = 'pending'",
+                [ticket_id])
             await conn.execute(
                 "UPDATE support.tickets SET status = 'escalated', queue = 'triage', "
                 "escalation_reason = %s, escalated_at = now(), updated_at = now() "
-                "WHERE id = %s AND status = 'processing'",
+                "WHERE id = %s AND status IN ('processing', 'awaiting_approval')",
                 [f"The copilot could not finish this ticket: {error[:300]}", ticket_id])
             await audit.record(conn, ticket_id=ticket_id, actor_type="system", actor_id="worker",
                                event_type="escalated", payload={

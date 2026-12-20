@@ -15,7 +15,8 @@ ActorType = Literal["system", "node", "person"]
 EventType = Literal[
     "received", "message_received", "classified", "context_fetched", "retrieved", "drafted", "proposed",
     "grounding_checked", "policy_decided", "approval_requested", "approved", "rejected", "edited",
-    "executed", "retried", "fallback_used", "escalated", "replied", "resolved", "follow_up_scheduled",
+    "approval_expired", "executed", "retried", "fallback_used", "escalated", "replied", "resolved",
+    "follow_up_scheduled",
     "reopened", "closed", "integrity_checked",
 ]
 

@@ -4,6 +4,10 @@ process_ticket runs the LangGraph case graph over one ticket. Intake queues it i
 transaction as the ticket, with the ticket as the job lock, so one ticket is never worked
 on by two workers at once. A failed attempt is retried with backoff and resumes from the
 last checkpoint; when the retries run out, the ticket goes to a person.
+
+resume_ticket wakes a run paused for approval; a decision in the approval inbox queues it in
+the same transaction as the decision. expire_approvals runs every five minutes and hands
+unanswered approvals to the next tier.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ async def get_runner():
             from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
             from copilot.graph.deps import build_deps
-            from copilot.graph.runner import CaseRunner
+            from copilot.graph.runner import CaseRunner, checkpoint_serde
 
             settings = get_settings()
             deps = await build_deps(settings)
@@ -48,16 +52,20 @@ async def get_runner():
                 settings.database_url, min_size=1, max_size=5, open=False,
                 kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row})
             await checkpoint_pool.open(wait=True)
-            _runner = CaseRunner(deps, AsyncPostgresSaver(checkpoint_pool))
+            _runner = CaseRunner(deps, AsyncPostgresSaver(checkpoint_pool, serde=checkpoint_serde()))
     return _runner
 
 
 @app.task(name="process_ticket", queue="tickets", pass_context=True,
           retry=RetryStrategy(max_attempts=MAX_ATTEMPTS, exponential_wait=2))
 async def process_ticket(context: JobContext, ticket_id: int) -> dict:
+    return await _run_with_retries(context, ticket_id, lambda r: r.run(ticket_id))
+
+
+async def _run_with_retries(context: JobContext, ticket_id: int, step) -> dict:
     runner = await get_runner()
     try:
-        return await runner.run(ticket_id)
+        return await step(runner)
     except Exception as exc:
         attempts = (context.job.attempts or 0) + 1
         if attempts >= MAX_ATTEMPTS:
@@ -66,6 +74,28 @@ async def process_ticket(context: JobContext, ticket_id: int) -> dict:
         else:
             log.warning("ticket %s attempt %s failed (%s); will retry", ticket_id, attempts, exc)
         raise
+
+
+@app.task(name="resume_ticket", queue="tickets", pass_context=True,
+          retry=RetryStrategy(max_attempts=MAX_ATTEMPTS, exponential_wait=2))
+async def resume_ticket(context: JobContext, ticket_id: int) -> dict:
+    return await _run_with_retries(context, ticket_id, lambda r: r.resume(ticket_id))
+
+
+@app.periodic(cron="*/5 * * * *", periodic_id="approval_timer")
+@app.task(name="expire_approvals", queue="maintenance", queueing_lock="expire_approvals")
+async def expire_approvals(timestamp: int) -> dict:
+    """Approvals past their expiry: ask the next tier, or wake the run to escalate."""
+    from copilot.approvals import expire_due
+
+    settings = get_settings()
+    async with await _connect() as conn, conn.transaction():
+        result = await expire_due(conn, escalation_role=settings.approval_escalation_role,
+                                  window_minutes=settings.approval_min_window_minutes,
+                                  queue=settings.worker_queue)
+    if result["expired"]:
+        log.info("approvals expired: %s", result)
+    return result
 
 
 @app.periodic(cron="17 3 * * *", periodic_id="nightly_audit_check")

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approval inbox · Support Ops Copilot</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#1d1d1b; --muted:#6b6b66; --line:#e3e2dc;
+          --accent:#2f5d8a; --ok:#2e7d4f; --bad:#a23b2a; --warn:#8a6a1f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  main { max-width:960px; margin:0 auto; padding:20px 24px 60px; }
+  .muted { color:var(--muted); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px 18px; margin-bottom:14px; }
+  .row { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+  .grow { flex:1; }
+  .tag { font-size:12px; padding:2px 8px; border-radius:10px; border:1px solid var(--line); color:var(--muted); }
+  h2 { font-size:16px; margin:0 0 4px; }
+  h3 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:14px 0 6px; font-weight:600; }
+  ul { margin:0; padding-left:18px; }
+  pre, .draft { white-space:pre-wrap; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; font-size:13px; margin:0; }
+  details summary { cursor:pointer; color:var(--accent); font-size:13px; margin-top:8px; }
+  button { font:inherit; padding:6px 14px; border-radius:6px; border:1px solid var(--line); background:var(--card); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.ok { background:var(--ok); border-color:var(--ok); color:#fff; }
+  button.bad { color:var(--bad); border-color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  input, textarea, select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  textarea { width:100%; min-height:54px; }
+  .actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+  .error { color:var(--bad); margin-top:8px; }
+  .notice { color:var(--ok); }
+  form.login { max-width:340px; margin:60px auto; display:grid; gap:10px; }
+  .amount { width:120px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Approval inbox</h1>
+  <div class="row" id="who"></div>
+</header>
+<main id="app"></main>
+
+<script>
+"use strict";
+// Every value from the API is inserted with textContent: ticket fields come from customers.
+const app = document.getElementById("app");
+const who = document.getElementById("who");
+let token = sessionStorage.getItem("copilot_token");
+let staff = JSON.parse(sessionStorage.getItem("copilot_staff") || "null");
+let view = "pending";
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+const money = c => "$" + (c / 100).toFixed(2);
+const when = iso => iso ? new Date(iso).toLocaleString() : "";
+
+async function api(path, options = {}) {
+  const res = await fetch(path, { ...options, headers: { "content-type": "application/json",
+    ...(token ? { authorization: "Bearer " + token } : {}), ...(options.headers || {}) } });
+  if (res.status === 401 && path !== "/v1/auth/token") { signOut(); throw new Error("Please sign in again."); }
+  const body = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
+  if (!res.ok) throw new Error(body?.detail ? (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail)) : res.statusText);
+  return body;
+}
+
+function signOut() {
+  token = null; staff = null;
+  sessionStorage.removeItem("copilot_token"); sessionStorage.removeItem("copilot_staff");
+  render();
+}
+
+function renderLogin() {
+  who.replaceChildren();
+  const error = el("div", { class: "error" });
+  const email = el("input", { type: "email", placeholder: "Email", autocomplete: "username", required: "" });
+  const password = el("input", { type: "password", placeholder: "Password", autocomplete: "current-password", required: "" });
+  const form = el("form", { class: "login card", onsubmit: async e => {
+    e.preventDefault(); error.textContent = "";
+    try {
+      const out = await api("/v1/auth/token", { method: "POST", body: JSON.stringify({ email: email.value, password: password.value }) });
+      token = out.access_token; staff = out.staff;
+      sessionStorage.setItem("copilot_token", token); sessionStorage.setItem("copilot_staff", JSON.stringify(staff));
+      render();
+    } catch (err) { error.textContent = err.message; }
+  } }, el("h2", {}, "Sign in"), email, password, el("button", { class: "primary", type: "submit" }, "Sign in"), error);
+  app.replaceChildren(form);
+}
+
+function paramsList(type, params) {
+  return el("ul", {}, Object.entries(params).map(([k, v]) =>
+    el("li", {}, k + ": ", k.endsWith("_cents") ? money(v) + ` (${v} cents)` : String(v))));
+}
+
+function decisionControls(card) {
+  if (!card.can_decide) {
+    const why = card.status !== "pending" ? `${card.status} by ${card.decided_by || "?"}${card.comment ? ": " + card.comment : ""}`
+      : card.requested_by === staff.email ? "You requested this action, so someone else must decide it."
+      : "You cannot decide this one.";
+    return el("p", { class: "muted" }, why);
+  }
+  const error = el("div", { class: "error" });
+  const comment = el("textarea", { placeholder: "Comment (required to reject)" });
+  const editable = Object.keys(card.params).filter(k => k.endsWith("_cents") || k === "seats");
+  const editInputs = editable.map(k => {
+    const input = el("input", { type: "number", class: "amount", min: "1", step: k.endsWith("_cents") ? "0.01" : "1",
+      value: k.endsWith("_cents") ? (card.params[k] / 100).toFixed(2) : card.params[k] });
+    return { key: k, input, label: el("label", {}, (k.endsWith("_cents") ? k.replace("_cents", " ($)") : k) + " ", input) };
+  });
+  const buttons = [];
+  async function send(decision) {
+    error.textContent = ""; buttons.forEach(b => b.disabled = true);
+    const body = { decision, comment: comment.value || null };
+    if (decision === "edit") {
+      body.params = Object.fromEntries(editInputs.map(({ key, input }) =>
+        [key, key.endsWith("_cents") ? Math.round(parseFloat(input.value) * 100) : parseInt(input.value, 10)]));
+    }
+    try { await api(`/v1/approvals/${card.id}/decision`, { method: "POST", body: JSON.stringify(body) }); load(); }
+    catch (err) { error.textContent = err.message; buttons.forEach(b => b.disabled = false); }
+  }
+  buttons.push(el("button", { class: "ok", onclick: () => send("approve") }, "Approve"));
+  buttons.push(el("button", { class: "bad", onclick: () => send("reject") }, "Reject"));
+  if (editInputs.length) buttons.push(el("button", { onclick: () => send("edit") }, "Save edit"));
+  return el("div", {},
+    editInputs.length ? el("div", { class: "actions" }, el("span", { class: "muted" }, "Edit:"), editInputs.map(e => e.label)) : null,
+    el("div", { class: "actions" }, comment),
+    el("div", { class: "actions" }, buttons),
+    error,
+    editInputs.length ? el("p", { class: "muted" }, "An edit is checked by policy again; if it still needs approval, someone else decides it.") : null);
+}
+
+function renderCard(card) {
+  const facts = card.policy_input || {};
+  return el("div", { class: "card" },
+    el("div", { class: "row" },
+      el("h2", { class: "grow" }, `${card.action_type.replaceAll("_", " ")} · ${card.ticket_ref}`),
+      el("span", { class: "tag" }, card.required_role),
+      el("span", { class: "tag" }, `${card.tier || "unknown"} tier`),
+      el("span", { class: "tag" }, `expires ${when(card.expires_at)}`)),
+    el("div", { class: "muted" }, `${card.subject || "(no subject)"} — ${card.contact_email}, customer ${card.customer_id || "?"}`),
+    el("h3", {}, "Proposed"), paramsList(card.action_type, card.params),
+    card.rationale ? el("p", {}, card.rationale) : null,
+    el("h3", {}, "Why policy asks for approval"),
+    el("ul", {}, (card.policy_reasons || []).map(r => el("li", {}, r))),
+    el("details", {}, el("summary", {}, "Facts policy saw"), el("pre", {}, JSON.stringify(facts, null, 2))),
+    el("h3", {}, "Evidence cited"),
+    card.evidence.length ? el("div", {}, card.evidence.map(e => el("details", {}, el("summary", {}, `${e.id} — ${e.title}`), el("pre", {}, e.content))))
+      : el("p", { class: "muted" }, "None."),
+    card.draft ? el("div", {}, el("h3", {}, "Drafted reply (sent if approved)"), el("div", { class: "draft" }, card.draft)) : null,
+    el("h3", {}, "Decision"), decisionControls(card));
+}
+
+async function load() {
+  app.replaceChildren(el("p", { class: "muted" }, "Loading…"));
+  try {
+    const cards = await api(`/v1/approvals?status=${view}`);
+    const tabs = el("div", { class: "actions" }, ["pending", "approved", "edited", "rejected", "expired"].map(s =>
+      el("button", { class: s === view ? "primary" : "", onclick: () => { view = s; load(); } }, s)));
+    app.replaceChildren(tabs, el("p", { class: "muted" }, `${cards.length} ${view} for ${staff.roles.join(", ")}, oldest first.`),
+      ...cards.map(renderCard));
+  } catch (err) {
+    app.replaceChildren(el("p", { class: "error" }, err.message));
+  }
+}
+
+function render() {
+  if (!token || !staff) return renderLogin();
+  who.replaceChildren(el("span", { class: "muted" }, `${staff.name} (${staff.roles.join(", ")})`),
+    el("button", { onclick: signOut }, "Sign out"));
+  load();
+}
+
+render();
+</script>
+</body>
+</html>
