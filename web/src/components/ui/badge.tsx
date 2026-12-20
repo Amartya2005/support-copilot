@@ -3,14 +3,15 @@ import * as React from "react";
 
 import { cn } from "@/lib/utils";
 
+/** Small uppercase tags: yellow for what wants attention, plain for the rest. */
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap",
+  "label-caps inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 whitespace-nowrap",
   {
     variants: {
       variant: {
-        default: "border-transparent bg-accent text-foreground",
-        outline: "border-border text-foreground",
-        muted: "border-transparent bg-muted text-muted-foreground",
+        default: "bg-accent text-accent-foreground",
+        outline: "ring-1 ring-inset ring-foreground/70 text-foreground",
+        muted: "text-muted-foreground",
       },
     },
     defaultVariants: { variant: "default" },

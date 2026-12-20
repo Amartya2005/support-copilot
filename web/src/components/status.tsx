@@ -25,8 +25,14 @@ export function StatusMark({ severity, children }: { severity: Severity; childre
   );
 }
 
+// Yellow for the stages that want a person; a ruled tag while the copilot or the customer has it;
+// plain once it is done.
+const NEEDS_PERSON = ["awaiting_approval", "draft_ready", "escalated"];
+const DONE = ["resolved", "closed"];
+
 export function TicketStatus({ status }: { status: string }) {
-  return <Badge variant={status === "escalated" ? "outline" : "default"}>{words(status)}</Badge>;
+  const variant = NEEDS_PERSON.includes(status) ? "default" : DONE.includes(status) ? "muted" : "outline";
+  return <Badge variant={variant}>{words(status)}</Badge>;
 }
 
 /** Time left on the SLA: warning past 50%, serious past 80%, critical when breached. */

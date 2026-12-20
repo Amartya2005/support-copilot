@@ -25,12 +25,12 @@ export function TR({ className, ...props }: React.HTMLAttributes<HTMLTableRowEle
 export function TH({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
   return (
     <th
-      className={cn("h-9 px-3 text-left align-middle text-xs font-medium text-muted-foreground", className)}
+      className={cn("label-caps h-9 px-3 text-left align-middle text-muted-foreground", className)}
       {...props}
     />
   );
 }
 
 export function TD({ className, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) {
-  return <td className={cn("px-3 py-2 align-middle", className)} {...props} />;
+  return <td className={cn("px-3 py-2.5 align-middle", className)} {...props} />;
 }

@@ -1,6 +1,7 @@
 import { ExternalLink, ShieldCheck, ShieldAlert } from "lucide-react";
 import { useRef } from "react";
 
+import { PageHeader } from "@/components/layout";
 import { LiveIndicator } from "@/components/LiveIndicator";
 import { SlaCountdown, StatusMark, TicketStatus } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
@@ -35,27 +36,24 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
   const { t, audit } = data;
 
   return (
-    <div className="flex flex-col gap-4">
-      <a href={href.queue} className="text-xs text-primary hover:underline">← Live queue</a>
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-lg font-semibold">
-            {t.ref} <TicketStatus status={t.status} />
-          </h1>
-          <p className="text-sm">{t.subject ?? "(no subject)"}</p>
-          <p className="mt-1 text-xs text-muted-foreground">
+    <div className="flex flex-col gap-6">
+      <a href={href.queue} className="label-caps text-muted-foreground hover:text-foreground">← Live queue</a>
+      <PageHeader
+        title={<>{t.ref} <TicketStatus status={t.status} /></>}
+        description={<>
+          <p className="text-base text-foreground">{t.subject ?? "(no subject)"}</p>
+          <p className="mt-1 text-xs">
             {t.contact_name ?? t.contact_email} · {t.customer_id ?? "unknown customer"} · {t.tier} · priority {t.priority}
             {" · "}{t.channel}{t.language ? ` · ${t.language}` : ""}{t.queue ? ` · queue ${t.queue}` : ""}
           </p>
-        </div>
-        <div className="flex flex-col items-end gap-1">
+        </>}
+        actions={<div className="flex flex-col items-end gap-1">
           <SlaCountdown start={t.created_at} due={t.sla_due_at} now={now}
                         stopped={["awaiting_customer", "resolved", "closed"].includes(t.status)} />
           <LiveIndicator live={live} />
-        </div>
-      </div>
+        </div>} />
       {t.escalation_reason && (
-        <Card className="border-serious/50"><CardContent className="pt-4 text-sm">
+        <Card className="border-l-[3px] border-serious"><CardContent className="pt-4 text-sm">
           <StatusMark severity="serious">Escalated</StatusMark>
           <p className="mt-1">{t.escalation_reason}</p>
         </CardContent></Card>
@@ -67,11 +65,11 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
             <CardHeader><CardTitle>Conversation</CardTitle></CardHeader>
             <CardContent className="flex flex-col gap-2">
               {t.messages.map((m) => (
-                <div key={m.id} className={m.direction === "inbound" ? "rounded-md bg-muted p-3"
-                  : m.direction === "internal" ? "rounded-md border border-dashed border-border p-3"
-                  : "rounded-md bg-accent p-3"}>
+                <div key={m.id} className={m.direction === "inbound" ? "rounded-sm border-l-[3px] border-neutral-dark bg-muted p-3"
+                  : m.direction === "internal" ? "rounded-sm border border-dashed border-border p-3"
+                  : "rounded-sm border-l-[3px] border-accent bg-muted/50 p-3"}>
                   <div className="mb-1 flex justify-between text-xs text-muted-foreground">
-                    <span>{m.direction} · {m.author}{m.delivery_status ? ` · ${m.delivery_status}` : ""}</span>
+                    <span><span className="label-caps text-foreground">{m.direction}</span> · {m.author}{m.delivery_status ? ` · ${m.delivery_status}` : ""}</span>
                     <span>{when(m.created_at)}</span>
                   </div>
                   <p className="whitespace-pre-wrap text-sm">{m.body}</p>
@@ -88,7 +86,7 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
               </CardHeader>
               <CardContent className="flex flex-col gap-3">
                 {t.issues.map((i) => (
-                  <div key={i.id} className="rounded-md border border-border p-3">
+                  <div key={i.id} className="rounded-sm border border-border p-3">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
                       {words(i.category)} <Badge variant="muted">{i.status}</Badge>
                       <span className="text-xs font-normal text-muted-foreground">run {i.run_id} · {i.product_area} · {i.urgency}</span>
@@ -161,7 +159,7 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
               <CardHeader><CardTitle>Drafts</CardTitle></CardHeader>
               <CardContent className="flex flex-col gap-3">
                 {t.drafts.map((d) => (
-                  <div key={d.id} className="rounded-md border border-border p-3">
+                  <div key={d.id} className="rounded-sm border border-border p-3">
                     <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <Badge variant="muted">{d.status}</Badge>
                       {d.grounding.passed ? <StatusMark severity="good">grounded</StatusMark>
@@ -185,7 +183,7 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
                 <dl className="grid gap-2 text-xs">
                   {Object.entries(t.briefs[0].brief).map(([k, v]) => (
                     <div key={k}>
-                      <dt className="font-semibold text-muted-foreground">{words(k)}</dt>
+                      <dt className="label-caps text-muted-foreground">{words(k)}</dt>
                       <dd>{Array.isArray(v) ? <ul className="list-disc pl-5">{v.map((x, i) => <li key={i}>{String(x)}</li>)}</ul> : String(v)}</dd>
                     </div>
                   ))}
@@ -204,12 +202,12 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
             <CardContent className="flex flex-col gap-2">
               {t.runs.length === 0 && <p className="text-xs text-muted-foreground">Not run yet.</p>}
               {t.runs.map((r) => (
-                <div key={r.id} className="rounded-md border border-border p-2 text-xs">
+                <div key={r.id} className="rounded-sm border border-border p-2.5 text-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-medium">Run {r.run_no} · {r.status}{r.outcome ? ` → ${words(r.outcome)}` : ""}</span>
                     {r.trace_url ? (
                       <a href={r.trace_url} target="_blank" rel="noreferrer"
-                         className="inline-flex items-center gap-1 text-primary hover:underline">
+                         className="inline-flex items-center gap-1 font-medium underline underline-offset-2">
                         Trace <ExternalLink className="h-3 w-3" aria-hidden />
                       </a>
                     ) : <span className="text-muted-foreground">no trace</span>}
@@ -251,10 +249,10 @@ export function TicketView({ ticketKey }: { ticketKey: string }) {
               <CardDescription>Append-only and hash-chained: every step, by whom.</CardDescription>
             </CardHeader>
             <CardContent>
-              <ol className="relative flex flex-col gap-3 border-l border-border pl-4">
+              <ol className="relative ml-1 flex flex-col gap-3 border-l border-border pl-4">
                 {audit.events.map((e) => (
                   <li key={e.seq} className="text-xs">
-                    <span className="absolute -left-[5px] mt-1 h-2.5 w-2.5 rounded-full border-2 border-card bg-primary" aria-hidden />
+                    <span className="absolute -left-[5px] mt-1 h-2.5 w-2.5 rounded-full border-2 border-rule bg-accent" aria-hidden />
                     <div className="flex justify-between gap-2">
                       <span className="font-medium">{words(e.event_type)}</span>
                       <span className="text-muted-foreground tabular">#{e.seq}</span>

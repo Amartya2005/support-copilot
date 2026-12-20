@@ -6,13 +6,13 @@ import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
   "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium " +
-    "transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary " +
+    "transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground " +
     "disabled:pointer-events-none disabled:opacity-50 cursor-pointer",
   {
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground hover:opacity-90",
-        outline: "border border-border bg-card hover:bg-muted",
+        outline: "ring-1 ring-inset ring-foreground/70 bg-card hover:bg-muted",
         ghost: "hover:bg-muted",
         destructive: "bg-critical text-white hover:opacity-90",
       },

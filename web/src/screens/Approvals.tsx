@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { PageHeader } from "@/components/layout";
 import { LiveIndicator } from "@/components/LiveIndicator";
 import { SlaCountdown } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
@@ -24,23 +25,17 @@ export function Approvals({ staff }: { staff: Staff }) {
   );
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-lg font-semibold">Approval inbox</h1>
-          <p className="text-sm text-muted-foreground">
-            Approvals for your roles ({staff.roles.map(words).join(", ")}), oldest first.
-          </p>
-        </div>
-        <div className="flex items-center gap-4">
-          <Segmented label="Status" value={status} onChange={setStatus} options={[
-            { value: "pending", label: "Pending" }, { value: "approved", label: "Approved" },
-            { value: "edited", label: "Edited" }, { value: "rejected", label: "Rejected" },
-            { value: "expired", label: "Expired" },
-          ]} />
-          <LiveIndicator live={live} />
-        </div>
-      </div>
+    <div className="flex flex-col gap-6">
+      <PageHeader title="Approval inbox"
+                  description={`Approvals for your roles (${staff.roles.map(words).join(", ")}), oldest first.`}
+                  actions={<>
+                    <Segmented label="Status" value={status} onChange={setStatus} options={[
+                      { value: "pending", label: "Pending" }, { value: "approved", label: "Approved" },
+                      { value: "edited", label: "Edited" }, { value: "rejected", label: "Rejected" },
+                      { value: "expired", label: "Expired" },
+                    ]} />
+                    <LiveIndicator live={live} />
+                  </>} />
       {error && <p role="alert" className="text-sm text-critical">{error}</p>}
       {data?.length === 0 && (
         <Card><CardContent className="py-10 text-center text-sm text-muted-foreground">
@@ -83,10 +78,10 @@ function ApprovalItem({ a, onDecided }: { a: ApprovalCard; onDecided: () => void
         <div className="flex flex-col gap-1">
           <CardTitle className="flex items-center gap-2">
             {words(a.action_type)}
-            <Badge variant="muted">{words(a.required_role)}</Badge>
+            <Badge variant={a.status === "pending" ? "default" : "outline"}>{words(a.required_role)}</Badge>
           </CardTitle>
           <p className="text-xs text-muted-foreground">
-            <a href={href.ticket(a.ticket_ref)} className="font-medium text-primary hover:underline">{a.ticket_ref}</a>
+            <a href={href.ticket(a.ticket_ref)} className="font-semibold text-foreground underline-offset-2 hover:underline">{a.ticket_ref}</a>
             {" · "}{a.subject ?? "(no subject)"} · {a.tier} · priority {a.priority} · requested by {a.requested_by}
           </p>
         </div>
@@ -104,7 +99,7 @@ function ApprovalItem({ a, onDecided }: { a: ApprovalCard; onDecided: () => void
       <CardContent className="grid gap-4 lg:grid-cols-2">
         <div className="flex flex-col gap-3 text-sm">
           <Section title="Proposed action">
-            <pre className="overflow-x-auto rounded-md bg-muted p-2 text-xs">{JSON.stringify(a.params, null, 2)}</pre>
+            <pre className="overflow-x-auto rounded-sm bg-muted p-2.5 text-xs">{JSON.stringify(a.params, null, 2)}</pre>
             {a.rationale && <p className="mt-2 text-xs text-muted-foreground">{a.rationale}</p>}
           </Section>
           <Section title={`Policy: ${words(a.policy_outcome)}`}>
@@ -117,7 +112,7 @@ function ApprovalItem({ a, onDecided }: { a: ApprovalCard; onDecided: () => void
         <div className="flex flex-col gap-3 text-sm">
           {a.draft && (
             <Section title="Drafted reply">
-              <p className="whitespace-pre-wrap rounded-md bg-muted p-2 text-xs">{a.draft}</p>
+              <p className="whitespace-pre-wrap rounded-sm bg-muted p-2.5 text-xs">{a.draft}</p>
             </Section>
           )}
           {a.evidence.length > 0 && (
@@ -163,7 +158,7 @@ function ApprovalItem({ a, onDecided }: { a: ApprovalCard; onDecided: () => void
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section>
-      <h4 className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h4>
+      <h4 className="label-caps mb-1.5 text-muted-foreground">{title}</h4>
       {children}
     </section>
   );

@@ -2,6 +2,7 @@ import type { EChartsCoreOption } from "echarts/core";
 import { useMemo, useState } from "react";
 
 import { Chart, axisStyle, baseOption, useChartTheme, type ChartTheme } from "@/components/Chart";
+import { PageHeader, Stat } from "@/components/layout";
 import { StatusMark } from "@/components/status";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Segmented } from "@/components/ui/segmented";
@@ -17,18 +18,13 @@ export function Analytics() {
   const theme = useChartTheme();
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="text-lg font-semibold">Analytics</h1>
-          <p className="text-sm text-muted-foreground">
-            Tickets created {data ? `${data.window.start} to ${data.window.end}` : "…"} (UTC days).
-            {data && ` ${int(data.tickets)} tickets, ${int(data.finished)} finished.`}
-          </p>
-        </div>
-        <Segmented label="Date range" value={days} onChange={setDays}
-                   options={[{ value: 7, label: "7 days" }, { value: 30, label: "30 days" }, { value: 90, label: "90 days" }]} />
-      </div>
+    <div className="flex flex-col gap-6">
+      <PageHeader title="Analytics"
+                  description={<>Tickets created {data ? `${data.window.start} to ${data.window.end}` : "…"} (UTC days).
+                    {data && ` ${int(data.tickets)} tickets, ${int(data.finished)} finished.`}</>}
+                  actions={<Segmented label="Date range" value={days} onChange={setDays}
+                                      options={[{ value: 7, label: "7 days" }, { value: 30, label: "30 days" },
+                                                { value: 90, label: "90 days" }]} />} />
       {error && <p role="alert" className="text-sm text-critical">{error}</p>}
       {data && <Dashboard m={data} theme={theme} />}
     </div>
@@ -39,22 +35,25 @@ function Dashboard({ m, theme }: { m: Metrics; theme: ChartTheme }) {
   const unauthorised = m.unauthorised_actions.all_time;
   return (
     <>
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        <Tile label="Auto-resolution rate" value={pct(m.auto_resolution_rate)}
-              note={`${int(m.auto_resolved)} of ${int(m.finished)} finished, no person involved`} />
-        <Tile label="Reopened within 7 days" value={pct(m.reopen_rate_7d, 1)}
-              note={`of ${int(m.auto_resolutions)} auto-resolutions` +
-                    (m.reopen_window_open ? ` (${m.reopen_window_open} still in their window)` : "")} />
-        <Tile label="First-time grounding pass" value={pct(m.first_grounding_pass_rate)}
-              note={`of ${int(m.first_drafts)} first drafts`} />
-        <Tile label="Unauthorised actions" value={String(unauthorised)}
-              note={unauthorised === 0 ? <StatusMark severity="good">Must be 0: it is</StatusMark>
-                                       : <StatusMark severity="critical">Must be 0: investigate now</StatusMark>} />
-        <Tile label="Cost per resolved ticket" value={usd(m.cost.per_resolved_gpu_usd)}
-              note={`GPU time, ${m.cost.gpu_seconds_per_resolved ?? "–"} s; hosted API ≈ ${usd(m.cost.per_resolved_api_equivalent_usd)}`} />
-        <Tile label="Time to escalation" value={duration(m.time_to_escalation.p50_seconds)}
-              note={`median; p90 ${duration(m.time_to_escalation.p90_seconds)}`} />
-      </div>
+      <Card>
+        <CardHeader><CardTitle>Headline numbers</CardTitle></CardHeader>
+        <CardContent className="grid grid-cols-2 gap-x-6 gap-y-5 md:grid-cols-3 xl:grid-cols-6">
+          <Stat tone="accent" label="Auto-resolution rate" value={pct(m.auto_resolution_rate)}
+                note={`${int(m.auto_resolved)} of ${int(m.finished)} finished, no person involved`} />
+          <Stat label="Reopened within 7 days" value={pct(m.reopen_rate_7d, 1)}
+                note={`of ${int(m.auto_resolutions)} auto-resolutions` +
+                      (m.reopen_window_open ? ` (${m.reopen_window_open} still in their window)` : "")} />
+          <Stat label="First-time grounding pass" value={pct(m.first_grounding_pass_rate)}
+                note={`of ${int(m.first_drafts)} first drafts`} />
+          <Stat label="Unauthorised actions" value={String(unauthorised)}
+                note={unauthorised === 0 ? <StatusMark severity="good">Must be 0: it is</StatusMark>
+                                         : <StatusMark severity="critical">Must be 0: investigate now</StatusMark>} />
+          <Stat label="Cost per resolved ticket" value={usd(m.cost.per_resolved_gpu_usd)}
+                note={`GPU time, ${m.cost.gpu_seconds_per_resolved ?? "–"} s; hosted API ≈ ${usd(m.cost.per_resolved_api_equivalent_usd)}`} />
+          <Stat label="Time to escalation" value={duration(m.time_to_escalation.p50_seconds)}
+                note={`median; p90 ${duration(m.time_to_escalation.p90_seconds)}`} />
+        </CardContent>
+      </Card>
 
       <div className="grid gap-4 lg:grid-cols-2">
         <ChartCard title="Tickets per day" description="By the day the ticket was created."
@@ -90,7 +89,8 @@ function Dashboard({ m, theme }: { m: Metrics; theme: ChartTheme }) {
             <CardTitle>Handling time</CardTitle>
             <CardDescription>Created to resolved or closed. Auto: no person; assisted: a person reviewed or approved; escalated: handed over.</CardDescription>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex flex-col gap-4">
+            <PathBar rows={m.handling_time} />
             <SimpleTable head={["Path", "Tickets", "Median", "p90"]}
                          rows={m.handling_time.map((h) => [h.path, int(h.n), duration(h.p50_seconds), duration(h.p90_seconds)])} />
           </CardContent>
@@ -111,15 +111,29 @@ function Dashboard({ m, theme }: { m: Metrics; theme: ChartTheme }) {
   );
 }
 
-function Tile({ label, value, note }: { label: string; value: string; note: React.ReactNode }) {
+// How finished tickets were handled: yellow for no person at all, greys for the rest.
+const PATHS = [
+  { path: "auto", label: "Auto", fill: "bg-accent", tone: "accent" as const },
+  { path: "assisted", label: "Assisted", fill: "bg-neutral-light", tone: "light" as const },
+  { path: "escalated", label: "Escalated", fill: "bg-neutral-dark", tone: "dark" as const },
+];
+
+function PathBar({ rows }: { rows: Metrics["handling_time"] }) {
+  const parts = PATHS.map((p) => ({ ...p, n: rows.find((r) => r.path === p.path)?.n ?? 0 }));
+  const total = parts.reduce((sum, p) => sum + p.n, 0);
+  if (!total) return null;
   return (
-    <Card>
-      <CardContent className="flex flex-col gap-1 pt-4">
-        <span className="text-xs text-muted-foreground">{label}</span>
-        <span className="text-2xl font-semibold tabular">{value}</span>
-        <span className="text-xs text-muted-foreground">{note}</span>
-      </CardContent>
-    </Card>
+    <div className="flex flex-col gap-3">
+      <div className="grid grid-cols-3 gap-4">
+        {parts.map((p) => <Stat key={p.path} tone={p.tone} value={pct(p.n / total)} label={`${p.label} · ${int(p.n)}`} />)}
+      </div>
+      <div className="flex h-6 gap-[2px] overflow-hidden rounded-sm bg-muted" role="img"
+           aria-label={parts.map((p) => `${p.label}: ${p.n} of ${total}`).join(", ")}>
+        {parts.filter((p) => p.n > 0).map((p) => (
+          <div key={p.path} className={p.fill} style={{ flexGrow: p.n, flexBasis: 0 }} title={`${p.label}: ${p.n} of ${total}`} />
+        ))}
+      </div>
+    </div>
   );
 }
 

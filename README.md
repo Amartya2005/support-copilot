@@ -360,10 +360,16 @@ Tickets count on the day they were created, so a day's rates settle as its ticke
 for `manager` and `support_lead`.
 
 **The manager console** (`web/`: Vite, React, TypeScript, Tailwind with shadcn/ui
-components, ECharts). Four screens:
+components, ECharts), branded FocusTrigger Automation. The look is concrete greys with
+charcoal ink and one yellow highlight: an icon rail and a side panel with a Work / Insights
+toggle; big titles on a dark rule; flat cards; numbers with a coloured bar on their left and a
+small-caps label; and yellow tags for what wants a person. The design tokens are in
+`web/src/index.css` (light and dark); the chart yellow is a deeper step, checked against each
+surface. Four screens:
 
 - **Queue**: open tickets, nearest SLA deadline first, with live countdowns, stage counts you
-  can filter by, and the waiting approvals. It updates as tickets change: Postgres triggers
+  can filter by, a bar of who the open tickets wait on (a person, the copilot or the customer),
+  and the waiting approvals. It updates as tickets change: Postgres triggers
   `NOTIFY console`, the API's `GET /v1/events` streams it over server-sent events, and the
   screen reloads what changed.
 - **Approvals**: the inbox for your roles, oldest first, with approve, reject (with a comment)
@@ -371,7 +377,8 @@ components, ECharts). Four screens:
 - **Ticket**: the conversation; each issue with its evidence (article, chunk, score); the
   proposals with the policy's decision, reasons and the approval; drafts and the case brief;
   each run with its Langfuse link; the model cost; and the audit timeline with the chain check.
-- **Analytics** (managers and support leads): the ten metrics for 7, 30 or 90 days; charts of
+- **Analytics** (managers and support leads): the ten metrics for 7, 30 or 90 days; how
+  finished tickets were handled (auto, assisted, escalated); charts of
   tickets and the auto-resolution rate per day, time per stage, exceptions and approval wait,
   each with a table view; and the numbers by category and tier.
 

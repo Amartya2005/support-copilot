@@ -7,7 +7,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
     <input
       className={cn(
         "h-9 w-full rounded-md border border-border bg-card px-3 text-sm outline-none " +
-          "focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20",
+          "focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-accent/60",
         className,
       )}
       {...props}
@@ -20,7 +20,7 @@ export function Textarea({ className, ...props }: React.TextareaHTMLAttributes<H
     <textarea
       className={cn(
         "min-h-16 w-full rounded-md border border-border bg-card px-3 py-2 text-sm outline-none " +
-          "focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20",
+          "focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-accent/60",
         className,
       )}
       {...props}

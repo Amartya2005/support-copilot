@@ -1,7 +1,8 @@
 @import "tailwindcss";
 
 /* Design tokens, shadcn-style: components use the role names, the values swap for dark mode.
-   Chart colors are the validated reference palette (blue first; status colors reserved). */
+   The FocusTrigger look: concrete greys, charcoal ink, one yellow highlight. The chart series is a
+   deeper step of that yellow, validated for each surface; status colors stay reserved. */
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -9,67 +10,88 @@
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
+  --color-rule: var(--rule);
+  --color-rail: var(--rail);
+  --color-sidebar: var(--sidebar);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-neutral-light: var(--neutral-light);
+  --color-neutral-dark: var(--neutral-dark);
   --color-good: var(--good);
   --color-warning: var(--warning);
   --color-serious: var(--serious);
   --color-critical: var(--critical);
-  --radius-md: 0.5rem;
-  --radius-lg: 0.75rem;
+  --radius-sm: 0.1875rem;
+  --radius-md: 0.25rem;
+  --radius-lg: 0.375rem;
 }
 
 :root {
   color-scheme: light;
-  --background: #f7f7f8;
-  --foreground: #191919;
-  --card: #ffffff;
-  --muted: #f0f0f1;
-  --muted-foreground: #666666;
-  --border: #e3e3e6;
-  --primary: #1b64be;
-  --primary-foreground: #ffffff;
-  --accent: #eef5fe;
+  --background: #ebebe9;
+  --foreground: #1c1c1b;
+  --card: #f7f7f5;
+  --muted: #e1e1de;
+  --muted-foreground: #5c5c59;
+  --border: #d2d2ce;
+  --rule: #1c1c1b;
+  --rail: #d7d7d3;
+  --sidebar: #e2e2df;
+  --primary: #222221;
+  --primary-foreground: #f7f7f5;
+  --accent: #e8d95a;
+  --accent-foreground: #1c1c1b;
+  --neutral-light: #bdbdb8;
+  --neutral-dark: #6d6d69;
   --good: #0aac23;
   --warning: #fbb315;
   --serious: #f18a59;
   --critical: #dc3c3d;
   /* charts */
-  --chart-surface: #ffffff;
-  --chart-text: #191919;
-  --chart-text-secondary: #666666;
-  --chart-grid: #ececec;
-  --series-1: #257de0;
-  --series-2: #f47230;
+  --chart-surface: #f7f7f5;
+  --chart-text: #1c1c1b;
+  --chart-text-secondary: #5c5c59;
+  --chart-grid: #e0e0dc;
+  --series-1: #c2ae22;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --background: #111111;
-    --foreground: #efefef;
-    --card: #191919;
-    --muted: #222222;
-    --muted-foreground: #9c9c9c;
-    --border: #2e2e2e;
-    --primary: #338ced;
-    --primary-foreground: #0b0b0b;
-    --accent: #1c2a3a;
-    --chart-surface: #191919;
-    --chart-text: #efefef;
-    --chart-text-secondary: #9c9c9c;
-    --chart-grid: #2a2a2a;
-    --series-1: #338ced;
-    --series-2: #e76624;
+    --background: #181818;
+    --foreground: #ececea;
+    --card: #1f1f1f;
+    --muted: #2a2a29;
+    --muted-foreground: #a3a3a0;
+    --border: #343433;
+    --rule: #ececea;
+    --rail: #0d0d0d;
+    --sidebar: #121212;
+    --primary: #ececea;
+    --primary-foreground: #141414;
+    --accent: #e3d35a;
+    --accent-foreground: #141414;
+    --neutral-light: #5a5a58;
+    --neutral-dark: #8f8f8b;
+    --chart-surface: #1f1f1f;
+    --chart-text: #ececea;
+    --chart-text-secondary: #a3a3a0;
+    --chart-grid: #2c2c2b;
+    --series-1: #ad9a26;
   }
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: -0.005em;
   -webkit-font-smoothing: antialiased;
 }
 
 .tabular { font-variant-numeric: tabular-nums; }
+
+/* Small uppercase labels: stat captions, table headers, badges, filters. */
+.label-caps { font-size: 0.625rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
