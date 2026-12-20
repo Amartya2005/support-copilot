@@ -16,6 +16,12 @@ x-app: &app
     LLM_BASE_URL: http://ollama:11434
     RERANKER_URL: http://reranker:80
     OPA_URL: http://opa:8181
+    # Replies go out through Mailpit's SMTP port, and the poller reads customer mail from its
+    # API. For a real inbox: SMTP_HOST/PORT/USERNAME/PASSWORD/STARTTLS and INBOUND_EMAIL=imap.
+    SMTP_HOST: ${SMTP_HOST:-mailpit}
+    SMTP_PORT: ${SMTP_PORT:-1025}
+    INBOUND_EMAIL: ${INBOUND_EMAIL:-mailpit}
+    MAILPIT_URL: http://mailpit:8025
     JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (see .env.example)}
   depends_on:
     migrate:
@@ -68,14 +74,18 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
 
-  # Runs LangGraph cases and scheduled jobs. Scale with --scale worker=N.
+  # Runs LangGraph cases, reply delivery, SLA timers, follow-ups and the inbox poller.
+  # Scale with --scale worker=N.
   worker:
     <<: *app
-    command: ["procrastinate", "--app=copilot.queue.app", "worker", "--queues=tickets,maintenance"]
+    command: ["procrastinate", "--app=copilot.queue.app", "worker",
+              "--queues=tickets,maintenance,outbound"]
     depends_on:
       migrate:
         condition: service_completed_successfully
       opa:
+        condition: service_started
+      mailpit:
         condition: service_started
 
   # Cross-encoder reranker (bge-reranker-v2-m3) on Text Embeddings Inference, CPU build.
@@ -111,6 +121,8 @@ services:
     #     reservations:
     #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
 
+  # Demo mail server: catches every email the stack sends (web inbox on :8025) and takes
+  # test emails from customers through SMTP or its API.
   mailpit:
     image: axllent/mailpit:latest
     restart: unless-stopped

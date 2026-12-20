@@ -38,7 +38,7 @@ def checkpoint_serde() -> JsonPlusSerializer:
               if isinstance(m, type) and issubclass(m, BaseModel) and m.__module__ == _state.__name__]
     return JsonPlusSerializer(allowed_msgpack_modules=[*models, Evidence, Retrieval])
 
-GRAPH_VERSION = "m4.1"
+GRAPH_VERSION = "m5.1"
 # A person owns these tickets now, or they are finished: the copilot does not touch them.
 SKIP_STATUSES = {"escalated", "awaiting_approval", "resolved", "closed"}
 

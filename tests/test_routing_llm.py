@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from copilot.graph.routing import gate_context, gate_retrieval, gate_triage, knn_vote
+from copilot.graph.routing import gate_issue, gate_retrieval, gate_triage, knn_vote
 from copilot.graph.state import CustomerContext, Issue, TriageOutput
 from copilot.llm.config import ModelsConfig, RoleConfig, RoutingConfig
 from copilot.llm.structured import StructuredLLM, StructuredOutputFailed, json_schema
@@ -32,23 +32,31 @@ def test_security_beats_everything():
 
 
 def test_multi_issue_and_low_confidence():
-    assert gate_triage([issue(), issue("product_error", "dashboard", 2)], None, ROUTING).code == "multi_issue"
+    # Several issues are worked in parallel, not escalated (milestone 5).
+    assert gate_triage([issue(), issue("product_error", "dashboard", 2)], None, ROUTING) is None
+    # The neighbours agree with one of the issues: no reason for doubt.
+    product = knn_vote([(str(i), "product_error") for i in range(5)])
+    assert gate_triage([issue(), issue("product_error", "dashboard", 2)], product, ROUTING) is None
     disagree = knn_vote([(str(i), "general_question") for i in range(5)])
     assert gate_triage([issue()], disagree, ROUTING).code == "low_confidence"
     weak = knn_vote([("1", "general_question"), ("2", "access_problem"), ("3", "product_error")])
     assert gate_triage([issue()], weak, ROUTING) is None    # a split vote is not evidence
 
 
-def test_context_gate():
+def test_issue_gate_holds_only_that_issue():
     nobody = CustomerContext(customer_id=None)
-    assert gate_context(issue(), nobody, ROUTING).code == "customer_not_identified"
-    assert gate_context(issue("general_question", "general"), nobody, ROUTING) is None
+    held = gate_issue(issue(n=3), nobody, ROUTING)
+    assert held.code == "customer_not_identified" and held.issue_ids == [3]
+    assert gate_issue(issue("general_question", "general"), nobody, ROUTING) is None
     down = CustomerContext(customer_id="C-1", customer={"id": "C-1"}, unavailable={"subs": "503"})
-    assert gate_context(issue(), down, ROUTING).code == "system_unavailable"
+    assert gate_issue(issue(), down, ROUTING).code == "system_unavailable"
+    # A product question does not depend on the subscription system.
+    assert gate_issue(issue("product_error", "dashboard"), down, ROUTING) is None
 
 
 def test_retrieval_gate():
     assert gate_retrieval(0.1, ROUTING).code == "weak_evidence"
+    assert gate_retrieval(0.1, ROUTING, issue_id=7).issue_ids == [7]
     assert gate_retrieval(0.9, ROUTING) is None
 
 

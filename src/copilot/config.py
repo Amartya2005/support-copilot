@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -75,6 +76,38 @@ class Settings(BaseSettings):
 
     # Worker.
     worker_queue: str = "tickets"
+    # Replies, follow-ups and SLA timers run on their own queue, so a slow model call never
+    # delays a reply that is ready to go.
+    outbound_queue: str = "outbound"
+
+    # Email (milestone 5). Replies go out through SMTP: Mailpit in the demo, any relay in
+    # production. support_address is the From of every reply and the inbox the poller reads.
+    support_address: str = "support@copilot.example"
+    support_name: str = "The Support Team"
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_starttls: bool = False
+    smtp_timeout_seconds: float = 10.0
+    # Inbound email: "off", "mailpit" (the demo inbox's API) or "imap" (a real mailbox).
+    inbound_email: Literal["off", "mailpit", "imap"] = "off"
+    mailpit_url: str = "http://localhost:8025"
+    imap_host: str | None = None
+    imap_port: int = 993
+    imap_username: str | None = None
+    imap_password: str | None = None
+    imap_folder: str = "INBOX"
+    inbound_batch_size: int = 50
+
+    # SLA timers (milestone 5): warnings at 50% and 80% of the window; at 100% the ticket's
+    # priority goes up one step and it is handed to this queue.
+    sla_breach_queue: str = "support_lead"
+
+    # Follow-ups (milestone 5): a resolved ticket with no reply from the customer for this
+    # long is closed; a restored workspace is checked again after access_check_minutes.
+    follow_up_quiet_hours: int = 72
+    access_check_minutes: int = 60
 
 
 @lru_cache

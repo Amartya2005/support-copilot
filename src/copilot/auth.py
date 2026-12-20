@@ -84,6 +84,14 @@ class TokenSigner:
                             "iss": ISSUER, "iat": now, "exp": expires}, self._secret, algorithm="HS256")
         return token, expires
 
+    def chat_token(self, session_id: str) -> str:
+        """The key a chat widget reads its session's replies with: issued at intake to the
+        browser that opened the session, never stored."""
+        return hmac.new(self._secret.encode(), f"chat:{session_id}".encode(), hashlib.sha256).hexdigest()
+
+    def verify_chat(self, session_id: str, token: str) -> bool:
+        return hmac.compare_digest(self.chat_token(session_id), token or "")
+
     def verify(self, token: str) -> int:
         try:
             claims = jwt.decode(token, self._secret, algorithms=["HS256"], issuer=ISSUER,

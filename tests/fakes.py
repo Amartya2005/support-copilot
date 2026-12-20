@@ -236,3 +236,37 @@ def credit_reply(amount_cents: int):
                            "rationale": "The customer was affected by a service problem."}],
         })
     return respond
+
+
+def issue_category(messages: list[dict]) -> str:
+    """The category of the issue a resolution call is about (`<issue>category: summary</issue>`)."""
+    return section(messages[-1]["content"], "issue").split(":", 1)[0].strip()
+
+
+def by_issue(replies: dict[str, Callable[[list[dict]], str]]) -> Callable[[list[dict]], str]:
+    """Parallel branches call the model in no fixed order: answer each call by its issue."""
+    def respond(messages: list[dict]) -> str:
+        return replies[issue_category(messages)](messages)
+    return respond
+
+
+def answer_reply(messages: list[dict]) -> str:
+    """A plain answer, no action, citing the best excerpt."""
+    ids = evidence_ids(messages)
+    return json.dumps({
+        "reply": f"DASH-500 means the dashboard could not load data; reload the page [{ids[0]}].",
+        "internal_note": "Answered from the help center.", "cannot_answer": False, "proposals": []})
+
+
+class FakeMailer:
+    """Stands in for the SMTP relay: keeps what was sent; `fail` makes the next sends raise."""
+
+    def __init__(self) -> None:
+        self.sent: list = []
+        self.fail = 0
+
+    async def send(self, message) -> None:
+        if self.fail:
+            self.fail -= 1
+            raise ConnectionRefusedError("SMTP relay refused the connection")
+        self.sent.append(message)

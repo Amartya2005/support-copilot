@@ -86,7 +86,8 @@ async def test_approved_refund_resumes_runs_and_resolves(api, runner, chat, owne
     assert ticket(app_conn, tid)["status"] == "resolved"
     kinds = [(e["event_type"], e["actor_id"]) for e in events(app_conn, tid)]
     assert ("approved", email) in kinds
-    assert [k for k, _ in kinds][-5:] == ["approved", "executed", "drafted", "replied", "resolved"]
+    assert [k for k, _ in kinds][-6:] == ["approved", "executed", "drafted", "replied", "resolved",
+                                          "follow_up_scheduled"]
     assert app_conn.execute("SELECT * FROM audit.verify_chain(%s)", [f"ticket:{tid}"]).fetchall() == []
     run = app_conn.execute("SELECT status FROM support.case_runs WHERE ticket_id = %s", [tid]).fetchone()
     assert run["status"] == "completed"

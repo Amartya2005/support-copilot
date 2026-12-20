@@ -54,7 +54,7 @@ async def test_duplicate_charge_gets_a_grounded_draft(api, runner, chat, app_con
 
     assert result["outcome"] == "draft_ready", result
     assert result["route"] == ["load_case", "triage", "customer_context", "retrieve", "resolve",
-                               "grounding_check", "policy_check", "save_draft"]
+                               "grounding_check", "join_issues", "policy_check", "save_draft"]
     t = ticket(app_conn, tid)
     assert t["status"] == "draft_ready"
 
@@ -62,7 +62,7 @@ async def test_duplicate_charge_gets_a_grounded_draft(api, runner, chat, app_con
     assert "ctx:billing" in draft["citations"]
     assert any(c.startswith("policies/refund-policy") for c in draft["citations"])
     assert draft["grounding"]["passed"] is True
-    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v2"
+    assert draft["model"] == RESOLUTION and draft["prompt_version"] == "resolution.v3"
 
     kinds = [e["event_type"] for e in events(app_conn, tid)]
     assert kinds == ["received", "classified", "context_fetched", "retrieved",
@@ -120,17 +120,6 @@ async def test_security_goes_straight_to_the_security_queue(api, runner, chat, a
     assert "possible account takeover" in note["body"]
     esc = events(app_conn, tid)[-1]
     assert esc["event_type"] == "escalated" and esc["payload"]["code"] == "security"
-
-
-async def test_multi_issue_ticket_is_escalated_until_fan_out(api, runner, chat, app_conn):
-    tid = await new_ticket(api, message=DUPLICATE_TEXT + ". Also the dashboard shows DASH-500.")
-    second = {"category": "product_error", "product_area": "dashboard", "urgency": "normal",
-              "summary": "dashboard error", "search_query": "dashboard DASH-500"}
-    chat.add(TRIAGE, triage_json("billing_dispute", "billing", query=DUPLICATE_QUERY, extra=[second]))
-    await runner.run(tid)
-    assert events(app_conn, tid)[-1]["payload"]["code"] == "multi_issue"
-    issues = app_conn.execute("SELECT status FROM support.issues WHERE ticket_id = %s", [tid]).fetchall()
-    assert [i["status"] for i in issues] == ["escalated", "escalated"]
 
 
 async def test_triage_disagreeing_with_labelled_examples_is_low_confidence(api, runner, chat, app_conn):

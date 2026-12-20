@@ -254,3 +254,22 @@ async def runner(settings, systems, kb, chat, policy):
     async with AsyncPostgresSaver.from_conn_string(settings.database_url, serde=checkpoint_serde()) as saver:
         yield CaseRunner(deps, saver)
     await deps.aclose()
+
+
+@pytest.fixture
+async def pool(settings: Settings):
+    """A connection pool on the application role, for code that runs outside a request."""
+    from copilot.db import open_pool
+
+    p = await open_pool(settings.database_url, max_size=4)
+    yield p
+    await p.close()
+
+
+@pytest.fixture
+async def adapters(settings: Settings, systems):
+    from copilot.adapters import build_adapters
+
+    a = build_adapters(settings, transport=httpx.ASGITransport(app=systems[0]), backoff_multiplier=0)
+    yield a
+    await a.aclose()

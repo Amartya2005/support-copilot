@@ -51,7 +51,7 @@ async def test_duplicate_charge_is_refunded_and_resolved(api, runner, chat, owne
     result = await runner.run(tid)
 
     assert result["outcome"] == "resolved", result
-    assert result["route"][-4:] == ["grounding_check", "policy_check", "execute", "respond"]
+    assert result["route"][-5:] == ["grounding_check", "join_issues", "policy_check", "execute", "respond"]
     [refund] = refunds(owner, s.extra_charge_id)
     assert refund["amount_cents"] == 20000
     assert refunds(owner, s.charge_ids[0]) == [], "the first, legitimate charge is untouched"
@@ -73,7 +73,8 @@ async def test_duplicate_charge_is_refunded_and_resolved(api, runner, chat, owne
     assert draft["status"] == "sent"
 
     kinds = [e["event_type"] for e in events(app_conn, tid)]
-    assert kinds[-6:] == ["proposed", "policy_decided", "executed", "drafted", "replied", "resolved"]
+    assert kinds[-7:] == ["proposed", "policy_decided", "executed", "drafted", "replied", "resolved",
+                          "follow_up_scheduled"]
     assert app_conn.execute("SELECT * FROM audit.verify_chain(%s)", [f"ticket:{tid}"]).fetchall() == []
     assert app_conn.execute("SELECT count(*) AS n FROM support.unauthorised_actions").fetchone()["n"] == 0
 

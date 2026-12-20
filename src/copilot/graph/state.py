@@ -84,12 +84,15 @@ class Escalation(BaseModel):
     code: str             # machine-readable reason, counted on the dashboard
     reason: str           # for the person who picks it up
     node: str
+    # The issues it holds back; empty means the whole ticket.
+    issue_ids: list[int] = Field(default_factory=list)
 
 
 class ProposalRecord(BaseModel):
     """A stored proposal and what policy said about it."""
     id: int
     position: int
+    issue_id: int | None = None
     action_type: str
     params: dict[str, Any]
     payload_hash: str
@@ -112,6 +115,52 @@ class ActionRecord(BaseModel):
     replayed: bool = False
 
 
+class IssueResult(BaseModel):
+    """What one issue's branch produced: a grounded part of the reply, or why it stopped."""
+    issue: Issue
+    evidence: list[Evidence] = Field(default_factory=list)
+    retrieval_top_score: float | None = None
+    draft: DraftOutput | None = None
+    draft_model: str | None = None
+    grounding: Grounding | None = None
+    grounding_attempts: int = 0
+    escalation: Escalation | None = None
+
+
+def merge_results(old: list[IssueResult], new: list[IssueResult]) -> list[IssueResult]:
+    """Parallel branches each add their issue's result; a re-run replaces it, never doubles it."""
+    by_issue = {r.issue.id: r for r in old}
+    by_issue.update({r.issue.id: r for r in new})
+    return sorted(by_issue.values(), key=lambda r: r.issue.position)
+
+
+class IssueWork(BaseModel):
+    """The state of one issue's branch (milestone 5): it sees the ticket and the customer's
+    records, and works on its own issue only."""
+    ticket_id: int
+    run_id: int
+    ticket: dict[str, Any] | None = None
+    customer_text: str = ""
+    issue: Issue
+    issue_count: int = 1
+    context: CustomerContext | None = None
+    evidence: list[Evidence] = Field(default_factory=list)
+    retrieval_top_score: float | None = None
+    draft: DraftOutput | None = None
+    draft_model: str | None = None
+    grounding: Grounding | None = None
+    grounding_attempts: int = 0
+    escalation: Escalation | None = None
+    results: Annotated[list[IssueResult], merge_results] = Field(default_factory=list)
+    route: Annotated[list[str], operator.add] = Field(default_factory=list)
+
+
+class IssueOut(BaseModel):
+    """What a branch hands back to the case."""
+    results: Annotated[list[IssueResult], merge_results] = Field(default_factory=list)
+    route: Annotated[list[str], operator.add] = Field(default_factory=list)
+
+
 class CaseState(BaseModel):
     ticket_id: int
     run_id: int
@@ -120,12 +169,17 @@ class CaseState(BaseModel):
     issues: list[Issue] = Field(default_factory=list)
     knn: KnnVote | None = None
     context: CustomerContext | None = None
+    # One result per issue, from the parallel branches (milestone 5).
+    results: Annotated[list[IssueResult], merge_results] = Field(default_factory=list)
+    # The joined view of the issues still being worked: every part's evidence, one reply made
+    # of the grounded parts, and every proposal with the issue it belongs to.
     evidence: list[Evidence] = Field(default_factory=list)
     retrieval_top_score: float | None = None
     draft: DraftOutput | None = None
     draft_model: str | None = None
     grounding: Grounding | None = None
     grounding_attempts: int = 0
+    proposal_issue_ids: list[int] = Field(default_factory=list)
     proposals: list[ProposalRecord] = Field(default_factory=list)
     actions: list[ActionRecord] = Field(default_factory=list)
     # Approvals (milestone 4): still waiting on a person, and whether a person changed an
@@ -134,6 +188,9 @@ class CaseState(BaseModel):
     reply_needs_review: bool = False
     approval_notes: list[str] = Field(default_factory=list)
     escalation: Escalation | None = None
+    # Issues that went to a person while the others carry on: allowed actions for the others
+    # still run, then the whole case is handed over with one brief.
+    held: Escalation | None = None
     outcome: Literal["draft_ready", "escalated", "resolved"] | None = None
     route: Annotated[list[str], operator.add] = Field(default_factory=list)
 

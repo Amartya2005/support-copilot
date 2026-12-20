@@ -30,10 +30,10 @@ async def _email(api, sender: str, message_id: str, *, subject="Help", text="Hel
         "in_reply_to": in_reply_to, "references": list(references)})
 
 
-def _jobs(conn, ticket_id: int) -> list[dict]:
+def _jobs(conn, ticket_id: int, task: str = "process_ticket") -> list[dict]:
     return conn.execute(
-        "SELECT task_name, status, lock, queueing_lock, args FROM procrastinate_jobs "
-        "WHERE args->>'ticket_id' = %s ORDER BY id", [str(ticket_id)]).fetchall()
+        "SELECT task_name, status, lock, queueing_lock, args, scheduled_at FROM procrastinate_jobs "
+        "WHERE args->>'ticket_id' = %s AND task_name = %s ORDER BY id", [str(ticket_id), task]).fetchall()
 
 
 async def test_web_form_from_known_customer(api, app_conn):
@@ -64,6 +64,10 @@ async def test_web_form_from_known_customer(api, app_conn):
     [job] = _jobs(app_conn, body["ticket_id"])
     assert job["task_name"] == "process_ticket" and job["status"] == "todo"
     assert job["lock"] == job["queueing_lock"] == f"ticket:{body['ticket_id']}"
+    # The SLA timer's first check waits for the half-way point of the 8-hour window.
+    [sla] = _jobs(app_conn, body["ticket_id"], "sla_check")
+    assert sla["status"] == "todo" and sla["queueing_lock"] == f"sla:{body['ticket_id']}"
+    assert (sla["scheduled_at"] - created).total_seconds() / 60 == pytest.approx(240, abs=1)
 
 
 async def test_customer_claims_do_not_change_tier(api):
@@ -183,7 +187,10 @@ async def test_reply_reopens_recently_resolved_ticket(api, owner):
     sender, message_id = unique_email(), f"<{uuid.uuid4()}@mail.example>"
     first = (await _email(api, sender, message_id)).json()
     owner.execute("UPDATE support.tickets SET status = 'resolved', resolved_at = now(), "
-                  "resolution_kind = 'auto' WHERE id = %s", [first["ticket_id"]])
+                  "resolution_kind = 'auto', sla_due_at = now() - interval '1 hour', sla_stage = 100 "
+                  "WHERE id = %s", [first["ticket_id"]])
+    window = _minutes(first["sla_due_at"], datetime.fromisoformat(
+        (await api.get(f"/v1/tickets/{first['ticket_id']}")).json()["created_at"]))
 
     reply = (await _email(api, sender, f"<{uuid.uuid4()}@mail.example>",
                           in_reply_to=message_id)).json()
@@ -191,7 +198,10 @@ async def test_reply_reopens_recently_resolved_ticket(api, owner):
     assert reply["status"] == "received"
     trail = (await api.get(f"/v1/tickets/{first['ticket_id']}/audit")).json()
     assert [e["event_type"] for e in trail["events"]] == ["received", "reopened", "message_received"]
-    assert trail["events"][1]["payload"] == {"previous_status": "resolved"}
+    assert trail["events"][1]["payload"]["previous_status"] == "resolved"
+    # The SLA clock starts again from the customer's new message.
+    ticket = (await api.get(f"/v1/tickets/{first['ticket_id']}")).json()
+    assert _minutes(ticket["sla_due_at"], datetime.now().astimezone()) == pytest.approx(window, abs=2)
 
 
 async def test_late_reply_opens_a_new_linked_ticket(api, owner):

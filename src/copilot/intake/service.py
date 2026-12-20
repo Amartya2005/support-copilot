@@ -22,7 +22,7 @@ from typing import Any
 from psycopg import AsyncConnection, errors
 from psycopg_pool import AsyncConnectionPool
 
-from copilot import audit
+from copilot import audit, timers
 from copilot.adapters import AdapterError, AdapterUnavailable, CrmAdapter
 from copilot.adapters.crm import ContactLookup
 from copilot.config import Settings
@@ -190,14 +190,14 @@ class IntakeService:
             INSERT INTO support.tickets
                 (channel, subject, contact_email, contact_name, customer_id, tier, tier_source,
                  priority, language, language_confidence, chat_session_id, sla_due_at,
-                 created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 sla_started_at, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id, ref, status, sla_due_at
             """,
             [msg.channel, msg.subject, msg.sender_email, contact_name,
              sender.lookup.customer.id if sender.lookup else None, sender.tier,
              sender.tier_source, INITIAL_PRIORITY, language, confidence,
-             msg.chat_session_id if msg.channel == "chat" else None, sla_due_at, now, now],
+             msg.chat_session_id if msg.channel == "chat" else None, sla_due_at, now, now, now],
         )
         ticket = await cur.fetchone()
         message_id = await self._insert_message(conn, ticket["id"], msg, now)
@@ -221,20 +221,29 @@ class IntakeService:
         await audit.record(conn, ticket_id=ticket["id"], actor_type="node", actor_id=ACTOR,
                            event_type="received", payload=payload)
         job_id = await self._enqueue(conn, ticket["id"])
+        await timers.schedule_sla_check(conn, ticket["id"], self._settings,
+                                        at=timers.stage_at(now, sla_due_at, timers.STAGES[0]))
         return IntakeResult(ticket_id=ticket["id"], ref=ticket["ref"], status=ticket["status"],
                             sla_due_at=ticket["sla_due_at"], created=True, job_id=job_id)
 
     async def _append(self, conn: AsyncConnection, ticket: dict, msg: InboundMessage) -> IntakeResult:
         now = self._clock()
         reopened = ticket["status"] in ("resolved", "closed")
-        if reopened:
+        answered = ticket["status"] == "awaiting_customer"
+        sla_due_at = ticket["sla_due_at"]
+        if reopened or answered:
+            # The next move is ours again: the ticket goes back to work and its SLA clock
+            # starts over from this message.
             await conn.execute(
                 "UPDATE support.tickets SET status = 'received', resolved_at = NULL, "
                 "closed_at = NULL, resolution_kind = NULL, updated_at = %s WHERE id = %s",
                 [now, ticket["id"]])
-            await audit.record(conn, ticket_id=ticket["id"], actor_type="node", actor_id=ACTOR,
-                               event_type="reopened",
-                               payload={"previous_status": ticket["status"]})
+            sla_due_at = await timers.restart_sla(conn, ticket, self._sla, self._settings, now)
+            if reopened:
+                await audit.record(conn, ticket_id=ticket["id"], actor_type="node", actor_id=ACTOR,
+                                   event_type="reopened",
+                                   payload={"previous_status": ticket["status"],
+                                            "sla_due_at": sla_due_at.isoformat()})
         else:
             await conn.execute("UPDATE support.tickets SET updated_at = %s WHERE id = %s",
                                [now, ticket["id"]])
@@ -244,8 +253,8 @@ class IntakeService:
                            payload={"channel": msg.channel, "message_id": message_id})
         job_id = await self._enqueue(conn, ticket["id"])
         return IntakeResult(ticket_id=ticket["id"], ref=ticket["ref"],
-                            status="received" if reopened else ticket["status"],
-                            sla_due_at=ticket["sla_due_at"], created=False, reopened=reopened,
+                            status="received" if reopened or answered else ticket["status"],
+                            sla_due_at=sla_due_at, created=False, reopened=reopened,
                             job_id=job_id)
 
     async def _insert_message(self, conn: AsyncConnection, ticket_id: int, msg: InboundMessage,

@@ -10,17 +10,18 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from copilot import approvals, audit
+from copilot import approvals, audit, outbound, timers
 from copilot.adapters import build_adapters
 from copilot.auth import AuthError, Staff, TokenSigner, authenticate, load_staff
 from copilot.config import Settings, get_settings
@@ -139,6 +140,16 @@ class IntakeOut(BaseModel):
     created: bool
     deduplicated: bool
     reopened: bool
+    # Chat only: the key the widget reads this session's replies with.
+    chat_token: str | None = None
+
+
+class ChatMessageOut(BaseModel):
+    id: int
+    direction: str
+    author: str
+    body: str
+    created_at: datetime
 
 
 def _intake(request: Request) -> IntakeService:
@@ -179,10 +190,30 @@ def _intake_router() -> APIRouter:
             in_reply_to=body.in_reply_to, references=body.references))
 
     @router.post("/chat", status_code=202, response_model=IntakeOut)
-    async def chat(body: ChatIn, service: Service) -> IntakeResult:
-        return await _receive(service, _to_message(
+    async def chat(body: ChatIn, service: Service, request: Request) -> IntakeOut:
+        result = await _receive(service, _to_message(
             channel="chat", sender_email=body.email, sender_name=body.name,
             body=body.message, chat_session_id=body.session_id))
+        return IntakeOut(**asdict(result), chat_token=request.app.state.signer.chat_token(body.session_id))
+
+    @router.get("/chat/{session_id}/messages", response_model=list[ChatMessageOut])
+    async def chat_messages(
+        session_id: str, request: Request,
+        x_chat_token: Annotated[str | None, Header()] = None,
+        after: Annotated[int, Query(ge=0)] = 0,
+    ) -> list[dict]:
+        """The chat widget's view of its session: the customer's messages and the replies
+        delivered to it. Needs the token intake issued for this session."""
+        if not request.app.state.signer.verify_chat(session_id, x_chat_token or ""):
+            raise HTTPException(403, "wrong or missing chat token")
+        async with request.app.state.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT m.id, m.direction, CASE WHEN m.direction = 'outbound' THEN 'support' "
+                "ELSE m.author END AS author, m.body, m.created_at FROM support.messages m "
+                "JOIN support.tickets t ON t.id = m.ticket_id WHERE t.chat_session_id = %s AND m.id > %s "
+                "AND (m.direction = 'inbound' OR (m.direction = 'outbound' AND m.delivery_status = 'sent')) "
+                "ORDER BY m.id", [session_id, after])
+            return await cur.fetchall()
 
     return router
 
@@ -196,6 +227,9 @@ class MessageOut(BaseModel):
     author: str
     body: str
     external_id: str | None
+    delivery_status: str | None = None
+    delivery_error: str | None = None
+    delivered_at: datetime | None = None
     created_at: datetime
 
 
@@ -244,6 +278,19 @@ class TicketDetail(Ticket):
     drafts: list[DraftOut] = []
     briefs: list[BriefOut] = []
     approvals: list[ApprovalSummary] = []
+
+
+class ReplyIn(BaseModel):
+    body: str = Field(min_length=1, max_length=20_000)
+    # True: the reply settles the ticket. False: it asks the customer something.
+    resolve: bool = False
+    # The drafted reply this one was made from, if any: it is marked sent, other drafts discarded.
+    draft_id: int | None = None
+
+
+class ReplyOut(BaseModel):
+    message_id: int
+    status: str
 
 
 class AuditEventOut(BaseModel):
@@ -317,6 +364,51 @@ def _tickets_router() -> APIRouter:
                 [ticket["id"]])
             ticket["approvals"] = await cur.fetchall()
         return ticket
+
+    @router.post("/{key}/reply", status_code=202, response_model=ReplyOut)
+    async def reply(key: str, body: ReplyIn, request: Request, staff: CurrentStaff) -> dict:
+        """A person answers the customer. The reply is queued for delivery in the same
+        transaction; resolving also schedules the close-if-quiet follow-up."""
+        settings = request.app.state.settings
+        async with request.app.state.pool.connection() as conn, conn.transaction():
+            ticket = await load_ticket(conn, key)
+            cur = await conn.execute("SELECT status FROM support.tickets WHERE id = %s FOR UPDATE",
+                                     [ticket["id"]])
+            status = (await cur.fetchone())["status"]
+            if status in ("closed", "processing"):
+                raise HTTPException(409, f"the ticket is {status}")
+            tid = ticket["id"]
+            message_id = await outbound.queue_reply(conn, ticket_id=tid, body=body.body,
+                                                    author=staff.email, settings=settings)
+            if body.draft_id is not None:
+                cur = await conn.execute("UPDATE support.drafts SET status = 'sent' WHERE id = %s AND "
+                                         "ticket_id = %s AND status = 'draft' RETURNING id",
+                                         [body.draft_id, tid])
+                if await cur.fetchone() is None:
+                    raise HTTPException(409, "that draft is not an open draft of this ticket")
+            await conn.execute("UPDATE support.drafts SET status = 'discarded' WHERE ticket_id = %s "
+                               "AND status = 'draft'", [tid])
+            new_status = "resolved" if body.resolve else "awaiting_customer"
+            await conn.execute(
+                "UPDATE support.tickets SET status = %s, owner = coalesce(owner, %s), updated_at = now(), "
+                "resolution_kind = CASE WHEN %s THEN 'human' ELSE resolution_kind END, "
+                "resolved_at = CASE WHEN %s THEN now() ELSE resolved_at END WHERE id = %s",
+                [new_status, staff.email, body.resolve, body.resolve, tid])
+            await audit.record(conn, ticket_id=tid, actor_type="person", actor_id=staff.email,
+                               event_type="replied", payload={"message_id": message_id,
+                                                              "draft_id": body.draft_id,
+                                                              "channel": ticket["channel"]})
+            if body.resolve:
+                # Nothing proposed for this ticket may run after a person settled it.
+                await conn.execute(
+                    "UPDATE support.approvals SET status = 'expired', decided_by = %s, decided_at = now(), "
+                    "comment = 'withdrawn: resolved by a person' WHERE ticket_id = %s AND status = 'pending'",
+                    [staff.email, tid])
+                await audit.record(conn, ticket_id=tid, actor_type="person", actor_id=staff.email,
+                                   event_type="resolved", payload={"resolution_kind": "human",
+                                                                   "previous_status": status})
+                await timers.schedule_after_reply(conn, ticket_id=tid, settings=settings)
+        return {"message_id": message_id, "status": new_status}
 
     @router.get("/{key}/audit", response_model=AuditTrail)
     async def get_audit(key: str, request: Request) -> dict:

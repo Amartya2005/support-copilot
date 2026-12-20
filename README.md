@@ -14,8 +14,8 @@ This repository follows its build order.
 | 2. Read-only happy path | LangGraph: triage, customer context, hybrid retrieval, cited draft, grounding check | **done** |
 | 3. Actions and policy | Typed proposals, OPA rules with tests, idempotent executor, auto-resolution | **done** |
 | 4. Human in the loop | `interrupt()` approvals, approval inbox, escalation briefs, JWT roles | **done** |
-| 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | next |
-| 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | |
+| 5. Breadth | Multi-issue fan-out, IMAP/Mailpit and chat channels, SLA timers, follow-ups | **done** |
+| 6. Visibility | Langfuse tracing, Presidio masking, metric views, timeline, analytics | next |
 | 7. Proof | Evaluation set, injection tests, threshold tuning, recorded demo | |
 
 ## What milestone 1 gives you
@@ -205,6 +205,93 @@ it stopped once someone decides.
   proposal, the policy's reasons, the exact facts OPA saw, the cited evidence, and the reply
   that will be sent. The React console comes in milestone 6.
 
+## What milestone 5 adds
+
+**Several issues in one ticket.** Triage splits the message into issues, and each issue runs
+its own branch in parallel through LangGraph's `Send`:
+
+```
+customer_context ─ fan_out ─┬─ work_issue(1): retrieve → resolve ⇄ grounding_check → issue_done ─┐
+                            └─ work_issue(2): …                                                  ─┴→ join_issues → policy_check → …
+```
+
+- Each branch drafts its own part of one reply. Part 1 greets, the last part signs off, and the
+  parts in between do neither (`prompts/resolution.v3.md`). `join_issues` puts the parts
+  together in issue order, merges their evidence and proposals, and remembers which issue
+  each proposal belongs to.
+- **Some stops apply to the whole ticket:** a security issue, triage that disagrees with
+  labelled examples, triage that fails. **Others hold only one issue:** a category rule, an
+  unknown customer, a system that is down, weak evidence, a failed draft or grounding check,
+  or a policy refusal. The other issues carry on. Their allowed actions still run, and then
+  the ticket goes to the team with **one case brief** that lists what was auto-resolved and
+  what is handed over. While any issue is held, no reply is sent: the partial draft is
+  stored for the person who takes the ticket.
+- `support.issues` records each issue's own outcome: auto-resolved, waiting for approval,
+  draft ready, or escalated.
+
+**Replies are delivered** (`copilot/outbound.py`). An auto-resolution or a person's reply is
+stored as an outbound message with `delivery_status = 'pending'`, and a `deliver_message` job
+is queued in the same transaction.
+
+- **Email** (also for web-form tickets) goes out through SMTP: Mailpit in the demo, any relay
+  in production. Every email has its own `Message-ID` (stored as the message's
+  `external_id`), plus `In-Reply-To`/`References` to the customer's mail and
+  `Re: … [T-000123]` in the subject. When the customer answers, the answer threads back onto
+  the same ticket. Header values from customers are folded onto one line.
+- **Chat**: intake returns a `chat_token` for the session. The widget reads the session's
+  messages and delivered replies with
+  `GET /v1/intake/chat/{session_id}/messages` and the `X-Chat-Token` header.
+- **Failures**: a failed send is retried 6 times with backoff (3 s to 4 min). After the last
+  attempt the message is marked `failed`, its follow-ups are cancelled, and the ticket goes to
+  `triage` with `delivery_failed`. A ticket whose reply never arrived is never closed.
+
+**Inbound email** (`copilot/intake/mailbox.py`). The `poll_inbox` task runs every minute and
+reads the support mailbox:
+
+- `INBOUND_EMAIL=mailpit` reads unread mail to `SUPPORT_ADDRESS` through Mailpit's API.
+- `INBOUND_EMAIL=imap` reads unseen messages over IMAP.
+
+Both share one RFC 822 parser. It prefers the plain-text part, reads HTML as text, drops
+quoted history, and takes threading headers. It skips automatic replies (`Auto-Submitted`,
+`Precedence: bulk`, `X-Autoreply`, mailing lists, delivery reports) and the support
+address's own mail. A message is marked read only after intake has it; intake's Message-ID
+dedup makes a re-read harmless.
+
+**People reply from the API.** `POST /v1/tickets/{key}/reply` takes `{body, resolve, draft_id}`
+from any signed-in staff member and queues the reply.
+
+- `resolve: true` marks the ticket resolved by a person, withdraws pending approvals, and
+  schedules the close-if-quiet follow-up.
+- Otherwise the ticket waits for the customer (`awaiting_customer`).
+
+**SLA timers** (`copilot/timers.py`) are deferred `sla_check` jobs, one waiting per ticket.
+
+- At 50% and 80% of the window they record an `sla_warning`.
+- At 100% they record `sla_breached` and raise the priority one step. A ticket that is not
+  being worked goes to `SLA_BREACH_QUEUE` (`support_lead`). A running case or one waiting for
+  an approver keeps its place, because the approval's own expiry hands it on.
+- The stage reached is stored on the ticket, so a repeated or late check records nothing twice
+  and catches up on missed stages.
+- The clock stops while the ticket is resolved, closed or waiting for the customer. It starts
+  again (`sla_started_at`) when the customer answers or reopens.
+- A priority raised by triage or a security escalation replaces the waiting check, so the
+  nearer deadline is checked at once.
+
+**Follow-ups** are deferred `run_follow_up` jobs.
+
+- **close_if_quiet**, scheduled `FOLLOW_UP_QUIET_HOURS` (72) after a resolving reply, closes
+  the ticket if the customer has not answered. If the customer answered, the ticket was
+  reopened, so the follow-up is cancelled. If the reply is still being delivered, it looks
+  again in an hour.
+- **confirm_access**, scheduled `ACCESS_CHECK_MINUTES` (60) after access is restored, reads
+  the workspace again. If it is suspended again, the ticket reopens and goes to `support`.
+  While the entitlements API is down, the job retries.
+
+Everything above writes to the ticket's audit chain: `delivered`, `delivery_failed`,
+`sla_warning`, `sla_breached`, `follow_up_scheduled`, `follow_up_done`, `closed`, `reopened`.
+Schema changes are in `0009_delivery_sla_follow_ups.sql`. The worker now also listens on the
+`outbound` queue.
+
 ## Run it with Docker Compose
 
 ```bash
@@ -243,7 +330,7 @@ docker run -d -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-lates
   --model-id BAAI/bge-reranker-v2-m3                  # the reranker
 opa run --server --addr 127.0.0.1:8181 policies &      # the policy decision point
 uv run copilot ingest
-uv run procrastinate --app=copilot.queue.app worker --queues=tickets,maintenance
+uv run procrastinate --app=copilot.queue.app worker --queues=tickets,maintenance,outbound
 ```
 
 `uv run copilot run-ticket <id>` runs the graph for one ticket in the foreground, without
@@ -268,9 +355,12 @@ The ticket shows Business tier (looked up in the CRM), English, and an SLA 8 hou
 worker triages it, fetches Maya's invoices, retrieves the refund policy and the
 duplicate-charge article, and drafts a cited reply proposing a refund of the extra $200.00
 charge. OPA allows it (Business tier, under $500.00, no recent refund), the executor makes the
-refund with an idempotency key, and the reply is sent. This message raises two issues (the
-charge and the access problem), so triage will normally split it, and until milestone 5 it is
-escalated as multi-issue; send only the billing sentence to see it auto-resolved. Send the same
+refund with an idempotency key. The message raises two issues, the charge and the access
+problem, so triage splits it and both run in parallel. Maya's workspace is on a billing hold,
+so the access branch proposes `restore_access`. Both actions run, and one reply answers both
+issues. It goes out by email, so open http://localhost:8025 to read it in Mailpit. An hour later
+a follow-up checks that the workspace is still active, and 72 quiet hours later the ticket
+closes. Send the same
 message from the other scenario customers below to see each approval and refusal. Ask Maya's
 refund a second time and policy refuses it: the charge is already refunded.
 
@@ -300,6 +390,19 @@ curl -XPUT localhost:8100/_faults/crm -H 'content-type: application/json' -d '{"
 curl -XPUT localhost:8100/_faults/billing -H 'content-type: application/json' -d '{"error_after_write_rate": 1.0}'
 curl -XDELETE localhost:8100/_faults
 ```
+
+To write in as a customer by email, send to the support address through Mailpit; the poller
+picks it up within a minute:
+
+```bash
+curl -s -XPOST localhost:8025/api/v1/send -H 'content-type: application/json' -d '{
+  "From": {"Email": "maya.okafor@northwind.example", "Name": "Maya Okafor"},
+  "To": [{"Email": "support@copilot.example"}],
+  "Subject": "Charged twice", "Text": "I was charged twice this month."}'
+```
+
+Answer the reply in the Mailpit UI (or send with an `In-Reply-To` header) and it threads onto
+the same ticket.
 
 Check the audit log at any time with `uv run copilot verify-audit`. It exits non-zero if
 any chain is broken or any action lacks a matching authorisation.
@@ -363,6 +466,19 @@ staff and resume the paused run. They cover:
 - model-written, fallback and invented-amount briefs;
 - sign-in, wrong passwords, tampered tokens and deactivated staff.
 
+Milestone 5 tests:
+- `tests/test_multi_issue.py`: the worked example (both issues fixed, one reply), one issue
+  held while the other is fixed, an outage or policy refusal holding only its issue, every
+  issue held, a security issue stopping everything, and both issues waiting for approval;
+- `tests/test_delivery.py`: email threading headers, never sending twice, a customer's answer
+  threading back, retries and hand-over, chat tokens, waiting for the customer;
+- `tests/test_timers.py`: warnings and breach, catching up late, the clock stopping and
+  restarting, the priority change rescheduling, closing quiet tickets, re-checking restored
+  access, retrying during an outage;
+- `tests/test_mailbox.py`: parsing, quoted history, HTML, auto-replies, dedup, a message left
+  unread on failure, and the Mailpit API;
+- `tests/test_worker_tasks.py`: the worker tasks as the worker calls them.
+
 ## Layout
 
 ```
@@ -383,14 +499,16 @@ src/copilot/
   llm/                       model clients (Ollama, OpenAI-compatible, TEI) and typed calls
   api/main.py                FastAPI: intake, sign-in, tickets, audit, approvals; serves the inbox
   api/static/inbox.html      the approval inbox (one page, no build step)
+  outbound.py                reply delivery: SMTP email with threading headers, chat, retries and hand-over
+  timers.py                  SLA checks (50/80/100%) and follow-ups (close if quiet, confirm access)
   approvals.py               approval decisions, the inbox query, expiry and escalation to a manager
   auth.py                    staff accounts, scrypt passwords, JWT signing, roles
-  intake/                    canonical tickets, threading, language, SLA
+  intake/                    canonical tickets, threading, language, SLA, inbound mail (IMAP, Mailpit)
   mock_systems/              simulated CRM, billing, subs, entitlements + fault injection
   policy/client.py           OPA client (fails closed) and policy version hash
   audit.py                   audit writer and chain verification
   queue.py                   Procrastinate app and in-transaction defer
   seed.py                    deterministic synthetic world with planted scenarios
-  worker/tasks.py            process_ticket and resume_ticket (run the case graph), approval expiry, nightly integrity checks
+  worker/tasks.py            case runs, delivery, SLA checks, follow-ups, inbox polling, approval expiry, nightly integrity checks
 tests/
 ```

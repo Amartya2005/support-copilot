@@ -17,7 +17,8 @@ EventType = Literal[
     "grounding_checked", "policy_decided", "approval_requested", "approved", "rejected", "edited",
     "approval_expired", "executed", "retried", "fallback_used", "escalated", "replied", "resolved",
     "follow_up_scheduled",
-    "reopened", "closed", "integrity_checked",
+    "reopened", "closed", "integrity_checked", "delivered", "delivery_failed", "sla_warning",
+    "sla_breached", "follow_up_done",
 ]
 
 
