@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://localhost:11434"
     embeddings_base_url: str | None = None  # defaults to llm_base_url
     reranker_url: str = "http://localhost:8080"
+    # "tei": text-embeddings-inference (POST /rerank). "llama_cpp": llama.cpp's server with
+    # --reranking (POST /v1/rerank), for ARM machines; its raw logits are mapped through a
+    # sigmoid unless reranker_raw_scores is set.
+    reranker_backend: Literal["tei", "llama_cpp"] = "tei"
+    reranker_raw_scores: bool = False
     models_config_path: Path = PROJECT_ROOT / "config" / "models.yaml"
     routing_config_path: Path = PROJECT_ROOT / "config" / "routing.yaml"
     prompts_dir: Path = PROJECT_ROOT / "prompts"

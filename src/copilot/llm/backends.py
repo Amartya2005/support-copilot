@@ -7,6 +7,7 @@ server can only produce valid JSON for it.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -165,4 +166,35 @@ class TeiReranker:
         scores = [0.0] * len(texts)
         for item in response.json():
             scores[item["index"]] = float(item["score"])
+        return scores
+
+
+class LlamaCppReranker:
+    """The same cross-encoder (a GGUF build of bge-reranker-v2-m3) served by llama.cpp's
+    server with --reranking (POST /v1/rerank). For machines text-embeddings-inference has no
+    image for, such as ARM servers.
+
+    llama.cpp returns the model's raw logit; text-embeddings-inference returns its sigmoid,
+    which is what the routing thresholds were tuned on, so `logits=True` maps them the same way.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, base_url: str, timeout: float = 120.0,
+                 logits: bool = True) -> None:
+        self._client, self._url, self._timeout, self._logits = client, base_url.rstrip("/"), timeout, logits
+
+    async def rerank(self, query: str, texts: list[str]) -> list[float]:
+        if not texts:
+            return []
+        try:
+            response = await self._client.post(
+                f"{self._url}/v1/rerank", json={"query": query, "documents": texts, "top_n": len(texts)},
+                timeout=self._timeout)
+        except httpx.TransportError as exc:
+            raise ModelUnavailable(f"reranker: {exc.__class__.__name__}") from exc
+        if response.status_code >= 400:
+            raise ModelUnavailable(f"reranker: HTTP {response.status_code}")
+        scores = [0.0] * len(texts)
+        for item in response.json()["results"]:
+            raw = float(item["relevance_score"])
+            scores[item["index"]] = 1 / (1 + math.exp(-raw)) if self._logits else raw
         return scores

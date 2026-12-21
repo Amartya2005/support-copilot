@@ -1,0 +1,26 @@
+# ARM servers (e.g. Oracle Cloud's free Ampere A1): text-embeddings-inference publishes no ARM
+# image, so the reranker runs on llama.cpp's server with a GGUF build of the same model
+# (bge-reranker-v2-m3), and the copilot talks to it with RERANKER_BACKEND=llama_cpp.
+# deploy/server.sh adds this file by itself on an aarch64 machine.
+
+services:
+  reranker:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    environment:
+      LLAMA_CACHE: /models
+    command: ["-hf", "gpustack/bge-reranker-v2-m3-GGUF:Q8_0", "--reranking",
+              "--host", "0.0.0.0", "--port", "80",
+              # A whole query and passage must fit in one batch.
+              "--ctx-size", "8192", "--batch-size", "8192", "--ubatch-size", "8192"]
+    volumes: !override
+      - llama-cache:/models
+
+  api:
+    environment:
+      RERANKER_BACKEND: llama_cpp
+  worker:
+    environment:
+      RERANKER_BACKEND: llama_cpp
+
+volumes:
+  llama-cache:

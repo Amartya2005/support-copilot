@@ -9,7 +9,8 @@
 # knowledge base, and prints the staff password once. Later runs: rebuild, restart, re-index.
 # Point the domain's DNS (an A record) at this server before the first run, so Caddy can get
 # its certificate. MODELS_CONFIG_PATH picks the models: config/models.cpu.yaml (the default
-# here, no GPU) or config/models.yaml (a GPU with 8 GB or more).
+# here, no GPU) or config/models.yaml (a GPU with 8 GB or more). On an ARM server (Oracle
+# Cloud's free Ampere A1, for one) deploy/compose.arm.yml is added by itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,13 +22,24 @@ if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; t
   curl -fsSL https://get.docker.com | sh
 fi
 
-if command -v ufw >/dev/null; then
+if command -v ufw >/dev/null && ufw status >/dev/null 2>&1 && [ ! -f /etc/iptables/rules.v4 ]; then
   log "Firewall: SSH, HTTP and HTTPS only"
   ufw allow OpenSSH >/dev/null
   ufw allow 80/tcp >/dev/null
   ufw allow 443/tcp >/dev/null
   ufw allow 443/udp >/dev/null
   ufw --force enable >/dev/null
+elif [ -f /etc/iptables/rules.v4 ]; then
+  # Oracle Cloud's images keep their own iptables rules (SSH only) instead of ufw: open HTTP
+  # and HTTPS above their final REJECT, and save so it survives a reboot. The cloud side
+  # (the subnet's security list) must allow 80 and 443 too.
+  log "Firewall: opening HTTP and HTTPS in iptables"
+  for rule in "-p tcp --dport 80" "-p tcp --dport 443" "-p udp --dport 443"; do
+    # shellcheck disable=SC2086
+    iptables -C INPUT $rule -m state --state NEW -j ACCEPT 2>/dev/null ||
+      iptables -I INPUT 5 $rule -m state --state NEW -j ACCEPT
+  done
+  command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null
 fi
 
 first_run=false
@@ -46,7 +58,11 @@ ENV
   first_run=true
 fi
 
-compose() { docker compose -f docker-compose.yml -f deploy/compose.public.yml "$@"; }
+overlays=(-f docker-compose.yml -f deploy/compose.public.yml)
+case "$(uname -m)" in
+  aarch64|arm64) overlays+=(-f deploy/compose.arm.yml) ;;   # no TEI image for ARM
+esac
+compose() { docker compose "${overlays[@]}" "$@"; }
 
 log "Building and starting the stack"
 compose up -d --build --remove-orphans

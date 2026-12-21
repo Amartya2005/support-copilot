@@ -551,6 +551,23 @@ password once. Run it again after `git pull` to update. Everything but the conso
 localhost: reach Mailpit, the simulated systems or Langfuse over SSH
 (`ssh -L 8025:localhost:8025 root@server`).
 
+**For free: Oracle Cloud's Always Free tier.** Its Ampere A1 machines (ARM) give 4 CPUs and
+24 GB RAM at no cost, enough for `config/models.cpu.yaml`. `deploy/server.sh` sees the ARM
+processor and adds `deploy/compose.arm.yml`, which serves the reranker with llama.cpp (the
+reranker's usual server has no ARM build) and opens HTTP and HTTPS in the image's iptables
+rules.
+
+1. Sign up at cloud.oracle.com (a card is asked for to verify you; Always Free resources are
+   not charged). Pick a home region with A1 capacity: it cannot be changed later.
+2. Create an instance: image Ubuntu 24.04, shape `VM.Standard.A1.Flex` with 4 OCPUs and 24 GB,
+   a boot volume of 100 GB, and your SSH public key. If it says "out of capacity", try another
+   availability domain or later.
+3. In the instance's subnet, open the default security list and add two ingress rules from
+   `0.0.0.0/0`: TCP port 80 and TCP port 443.
+4. Point the domain's A record at the instance's public IP.
+5. On the instance: `sudo -i`, clone the repository, then
+   `SITE_ADDRESS=ops.your-domain.example deploy/server.sh`.
+
 On a public address, failed sign-ins are throttled: after 10 failures in 15 minutes for one
 email, or from one client address, sign-in answers 429 until the window moves on
 (`SIGN_IN_MAX_FAILURES`, `SIGN_IN_WINDOW_SECONDS`). The client address is the one Caddy saw;
@@ -769,6 +786,7 @@ eval/tickets.yaml            the labelled evaluation set; eval/baselines/ the ac
 demo/record.js               records the end-to-end demo through the console (Playwright)
 deploy/server.sh             installs or updates the stack on one server, with HTTPS
 deploy/compose.public.yml    the server overlay: the console on ports 80 and 443
+deploy/compose.arm.yml       ARM servers: the reranker on llama.cpp
 docs/demo/                   the recorded demo
 data/triage_examples.jsonl   labelled tickets for the kNN confidence check
 knowledge/                   help-center articles, runbooks and policies (Markdown)

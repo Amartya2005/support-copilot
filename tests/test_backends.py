@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from copilot.llm.backends import (
+    LlamaCppReranker,
     ModelUnavailable,
     OllamaChat,
     OllamaEmbedder,
@@ -69,6 +70,19 @@ async def test_tei_reranker_returns_scores_in_input_order():
     assert await TeiReranker(client, "http://tei").rerank("q", ["a", "b", "c"]) == [0.1, 0.5, 0.9]
     assert json.loads(seen[0].content)["texts"] == ["a", "b", "c"]
     assert await TeiReranker(client, "http://tei").rerank("q", []) == []
+
+
+async def test_llama_cpp_reranker_maps_logits_like_tei():
+    client, seen = server(lambda r: httpx.Response(200, json={"model": "bge", "results": [
+        {"index": 1, "relevance_score": 0.0}, {"index": 0, "relevance_score": 2.0},
+        {"index": 2, "relevance_score": -3.0}]}))
+    scores = await LlamaCppReranker(client, "http://llama/").rerank("q", ["a", "b", "c"])
+    assert [round(x, 4) for x in scores] == [0.8808, 0.5, 0.0474]
+    sent = json.loads(seen[0].content)
+    assert seen[0].url.path == "/v1/rerank" and sent["documents"] == ["a", "b", "c"] and sent["top_n"] == 3
+    raw = await LlamaCppReranker(client, "http://llama", logits=False).rerank("q", ["a", "b", "c"])
+    assert raw == [2.0, 0.0, -3.0]
+    assert await LlamaCppReranker(client, "http://llama").rerank("q", []) == []
 
 
 @pytest.mark.parametrize("response", [httpx.Response(503), httpx.Response(404, text="model not found")])

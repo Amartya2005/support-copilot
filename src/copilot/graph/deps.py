@@ -17,6 +17,7 @@ from copilot.intake.sla import SlaPolicy
 from copilot.llm.backends import (
     ChatBackend,
     Embedder,
+    LlamaCppReranker,
     OllamaChat,
     OllamaEmbedder,
     OpenAICompatibleChat,
@@ -80,7 +81,10 @@ def model_clients(settings: Settings, models: ModelsConfig,
     else:
         chat = OpenAICompatibleChat(http, settings.llm_base_url)
         embedder = OpenAICompatibleEmbedder(http, embed_url, embed_model)
-    return chat, embedder, TeiReranker(http, settings.reranker_url)
+    reranker: Reranker = (
+        LlamaCppReranker(http, settings.reranker_url, logits=not settings.reranker_raw_scores)
+        if settings.reranker_backend == "llama_cpp" else TeiReranker(http, settings.reranker_url))
+    return chat, embedder, reranker
 
 
 async def build_deps(settings: Settings) -> Deps:
