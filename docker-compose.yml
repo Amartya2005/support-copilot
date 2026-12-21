@@ -17,6 +17,8 @@ x-app: &app
     MOCK_SYSTEMS_URL: http://mock-systems:8100
     LLM_BASE_URL: http://ollama:11434
     RERANKER_URL: http://reranker:80
+    # config/models.yaml expects a GPU; config/models.cpu.yaml runs the 4B model everywhere.
+    MODELS_CONFIG_PATH: ${MODELS_CONFIG_PATH:-config/models.yaml}
     OPA_URL: http://opa:8181
     # Replies go out through Mailpit's SMTP port, and the poller reads customer mail from its
     # API. For a real inbox: SMTP_HOST/PORT/USERNAME/PASSWORD/STARTTLS and INBOUND_EMAIL=imap.
@@ -143,6 +145,10 @@ services:
     build: ./web
     image: support-copilot-web:dev
     restart: unless-stopped
+    environment:
+      # A domain name here (on a server: see deploy/compose.public.yml) makes Caddy serve
+      # HTTPS with a certificate it gets and renews itself. Unset: plain HTTP on port 80.
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
     depends_on:
       api:
         condition: service_started

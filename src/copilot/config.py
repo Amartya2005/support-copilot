@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     # API processes would not accept each other's tokens. Set it (32+ random bytes) to run.
     jwt_secret: str | None = None
     jwt_ttl_minutes: int = 480
+    # Failed sign-ins allowed per email, and per client address, in the window; then sign-in
+    # waits for the window to move on.
+    sign_in_max_failures: int = 10
+    sign_in_window_seconds: int = 900
     # Approvals expire with the ticket's SLA, but never sooner than this after they are asked.
     approval_min_window_minutes: int = 60
     # Who is asked when an approval expires unanswered.

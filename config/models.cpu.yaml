@@ -1,0 +1,48 @@
+# Which model plays each role, for a machine with no GPU. Select it with
+# MODELS_CONFIG_PATH=config/models.cpu.yaml (in .env for Docker Compose). The GPU default is
+# config/models.yaml.
+
+backend: ollama
+
+roles:
+  # CPU-only machines (16 GB RAM, no GPU): the 4B model for every role, as the design's
+  # hardware table suggests. Thinking is off and outputs are shorter, because on a CPU each
+  # token is slow; expect tens of seconds per model step. Re-run the evaluation set
+  # (`copilot eval run --models real`) before relying on it.
+  triage:
+    model: qwen3.5:4b
+    fallback: null
+    temperature: 0
+    think: false
+    max_tokens: 1024
+  resolution:
+    model: qwen3.5:4b
+    fallback: null
+    temperature: 0
+    think: false
+    max_tokens: 2048
+  escalation:
+    model: qwen3.5:4b
+    fallback: null
+    temperature: 0
+    think: false
+    max_tokens: 1536
+
+embeddings:
+  model: bge-m3
+  dimensions: 1024
+
+reranker:
+  # Served by Hugging Face text-embeddings-inference (the "reranker" compose service).
+  model: BAAI/bge-reranker-v2-m3
+
+# Reference prices for the notional cost per ticket (milestone 6). The copilot runs its own
+# models, so the real cost is GPU time: each chat call's compute time (Ollama's prompt and
+# eval durations; wall time on other servers) is priced at gpu_hour_usd. The token prices
+# are what a hosted API with a comparable model would charge, for comparison only.
+# These are illustrative figures: set them to your own GPU and the prices you compare with.
+pricing:
+  gpu_hour_usd: 0.70          # an L4-class cloud GPU, on demand
+  tokens:                     # USD per million tokens
+    qwen3.5:4b: {input: 0.05, output: 0.20}
+    qwen3.5:9b: {input: 0.10, output: 0.40}

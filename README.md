@@ -506,7 +506,7 @@ Run it on a freshly seeded database: it sends the two tickets itself.
 
 ```bash
 cp .env.example .env            # then change the passwords
-docker compose up -d --build    # postgres, migrate, api, worker, mock-systems, opa, ollama, reranker, mailpit
+docker compose up -d --build    # postgres, migrate, api, worker, mock-systems, opa, ollama, reranker, mailpit, web
 docker compose run --rm migrate copilot seed
 docker compose run --rm migrate copilot seed-staff   # demo staff for each role (asks for a password)
 docker compose exec ollama ollama pull qwen3.5:4b
@@ -526,6 +526,38 @@ For tracing, add the `observability` profile (see milestone 6 above):
 ```bash
 docker compose --profile observability up -d
 ```
+
+## Deploy it on a server
+
+One Linux server runs the whole stack, as in development; `deploy/` adds what a public
+address needs.
+
+- **Size.** Without a GPU, use `config/models.cpu.yaml` (the 4B model for every role): 4
+  vCPUs and 16 GB RAM work, though each model step takes tens of seconds. An 8 GB+ NVIDIA GPU
+  runs the default `config/models.yaml` comfortably (uncomment the GPU lines on the `ollama`
+  service). Leave Langfuse off on a 16 GB machine.
+- **Domain.** Point a DNS A record (e.g. `ops.your-domain.example`) at the server first.
+- **Install.** On the server, as root, from a checkout of this repository:
+
+```bash
+SITE_ADDRESS=ops.your-domain.example deploy/server.sh
+```
+
+The script installs Docker, opens only SSH, HTTP and HTTPS, writes `.env` with fresh
+passwords and signing secret, starts the stack with `deploy/compose.public.yml` (Caddy on
+ports 80 and 443, getting and renewing the certificate itself), pulls the models, seeds the
+simulated systems and the demo staff, indexes the knowledge base, and prints the staff
+password once. Run it again after `git pull` to update. Everything but the console stays on
+localhost: reach Mailpit, the simulated systems or Langfuse over SSH
+(`ssh -L 8025:localhost:8025 root@server`).
+
+On a public address, failed sign-ins are throttled: after 10 failures in 15 minutes for one
+email, or from one client address, sign-in answers 429 until the window moves on
+(`SIGN_IN_MAX_FAILURES`, `SIGN_IN_WINDOW_SECONDS`). The client address is the one Caddy saw;
+a client cannot set it. The demo staff and the simulated customer data are for a
+demonstration: before real customers write in, connect a real inbox (SMTP and IMAP in `.env`)
+and the real CRM and billing systems behind the adapters, and replace the demo sign-in with
+your identity provider.
 
 ## Run it without Docker (development)
 
@@ -735,6 +767,8 @@ config/models.yaml           models per role, fallback, thinking, backend (ollam
 config/routing.yaml          confidence thresholds, per-category policy and required systems
 eval/tickets.yaml            the labelled evaluation set; eval/baselines/ the accepted runs
 demo/record.js               records the end-to-end demo through the console (Playwright)
+deploy/server.sh             installs or updates the stack on one server, with HTTPS
+deploy/compose.public.yml    the server overlay: the console on ports 80 and 443
 docs/demo/                   the recorded demo
 data/triage_examples.jsonl   labelled tickets for the kNN confidence check
 knowledge/                   help-center articles, runbooks and policies (Markdown)

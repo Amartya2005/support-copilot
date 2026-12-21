@@ -394,6 +394,50 @@ async def test_sign_in_and_tokens(api, settings, app_conn):
     assert (await api.get("/v1/auth/me", headers={"authorization": f"Bearer {token}"})).status_code == 401
 
 
+async def test_failed_sign_ins_are_throttled(api, settings):
+    from tests.conftest import STAFF_PASSWORD, make_staff
+
+    email, _ = make_staff(settings, ["agent"], name="Guessed")
+    attacker = {"authorization": "", "x-forwarded-for": "203.0.113.7"}
+    for i in range(settings.sign_in_max_failures):
+        r = await api.post("/v1/auth/token", json={"email": email, "password": f"guess {i}"},
+                           headers=attacker)
+        assert r.status_code == 401
+    # Past the limit even the right password waits, and the answer says for how long.
+    blocked = await api.post("/v1/auth/token", json={"email": email, "password": STAFF_PASSWORD},
+                             headers=attacker)
+    assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) > 0
+    # The account is held from everywhere, and the guessing address for every account.
+    elsewhere = {"authorization": "", "x-forwarded-for": "198.51.100.20"}
+    assert (await api.post("/v1/auth/token", json={"email": email, "password": STAFF_PASSWORD},
+                           headers=elsewhere)).status_code == 429
+    other, _ = make_staff(settings, ["agent"], name="Other")
+    assert (await api.post("/v1/auth/token", json={"email": other, "password": STAFF_PASSWORD},
+                           headers=attacker)).status_code == 429
+    # Someone else, from somewhere else, is not affected.
+    assert (await api.post("/v1/auth/token", json={"email": other, "password": STAFF_PASSWORD},
+                           headers=elsewhere)).status_code == 200
+
+
+def test_sign_in_throttle_window():
+    from copilot.auth import SignInThrottle
+
+    now = [1000.0]
+    t = SignInThrottle(max_failures=3, window_seconds=60, clock=lambda: now[0])
+    for _ in range(3):
+        assert t.retry_after("A@x.example", "1.2.3.4") == 0
+        t.failed("a@x.example ", "1.2.3.4")
+        now[0] += 10
+    assert t.retry_after("a@x.example", "5.6.7.8") == 30      # first failure at 1000, now 1030
+    now[0] += 30
+    assert t.retry_after("a@x.example", "5.6.7.8") == 0
+    t.failed("a@x.example", None)
+    t.failed("a@x.example", None)
+    assert t.retry_after("a@x.example", None) > 0
+    t.succeeded("a@x.example")
+    assert t.retry_after("a@x.example", None) == 0
+
+
 def test_password_hashing():
     from copilot.auth import hash_password, verify_password
 

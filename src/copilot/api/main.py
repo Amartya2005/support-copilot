@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from copilot import __version__, approvals, audit, outbound, timers, tracing
 from copilot.adapters import build_adapters
 from copilot.api import console
-from copilot.auth import AuthError, Staff, TokenSigner, authenticate, load_staff
+from copilot.auth import AuthError, SignInThrottle, Staff, TokenSigner, authenticate, load_staff
 from copilot.config import Settings, get_settings
 from copilot.db import open_pool
 from copilot.domain import InboundMessage, Ticket, TicketStatus
@@ -76,6 +76,7 @@ def create_app(
         app.state.intake = IntakeService(pool, adapters.crm,
                                          SlaPolicy.from_file(settings.sla_config_path), settings)
         app.state.signer = TokenSigner(settings.jwt_secret, settings.jwt_ttl_minutes)
+        app.state.throttle = SignInThrottle(settings.sign_in_max_failures, settings.sign_in_window_seconds)
         app.state.settings = settings
         app.state.broadcaster = console.Broadcaster(settings.database_url)
         install_log_masking()
@@ -549,15 +550,33 @@ class TokenOut(BaseModel):
     staff: StaffOut
 
 
+def _client_address(request: Request) -> str | None:
+    """The caller's address. Behind the console's Caddy, which replaces any X-Forwarded-For a
+    client sends with the address it saw, that header is the real client; the API's own port is
+    bound to localhost, so nothing else can reach it to forge one."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or None
+    return request.client.host if request.client else None
+
+
 def _auth_router() -> APIRouter:
     router = APIRouter()
 
     @router.post("/token", response_model=TokenOut)
     async def token(body: TokenIn, request: Request) -> dict:
+        throttle: SignInThrottle = request.app.state.throttle
+        client = _client_address(request)
+        wait = throttle.retry_after(body.email, client)
+        if wait:
+            raise HTTPException(429, "too many failed sign-ins; try again later",
+                                headers={"Retry-After": str(wait)})
         async with request.app.state.pool.connection() as conn:
             staff = await authenticate(conn, body.email, body.password)
         if staff is None:
+            throttle.failed(body.email, client)
             raise HTTPException(401, "wrong email or password")
+        throttle.succeeded(body.email)
         access, expires = request.app.state.signer.issue(staff)
         return {"access_token": access, "expires_at": expires, "staff": staff.model_dump()}
 

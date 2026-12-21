@@ -1,0 +1,22 @@
+# Server overlay: the console (and the API behind it) on ports 80 and 443, with HTTPS for the
+# domain in SITE_ADDRESS. Caddy gets the certificate from Let's Encrypt and renews it; the
+# domain's DNS must already point at this server. Every other service stays on localhost.
+#
+#   docker compose -f docker-compose.yml -f deploy/compose.public.yml up -d
+# (deploy/server.sh runs this for you.)
+
+services:
+  web:
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS (the domain) in .env}
+    ports: !override
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy-data:/data        # certificates: keep them, or Let's Encrypt rate limits bite
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

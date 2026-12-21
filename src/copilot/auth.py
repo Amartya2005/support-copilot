@@ -14,6 +14,8 @@ import hashlib
 import hmac
 import logging
 import secrets
+import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -145,3 +147,58 @@ DEMO_STAFF = [
     ("sam.security@copilot.example", "Sam Security", ["agent", "security"]),
     ("max.manager@copilot.example", "Max Manager", ["manager", "support_lead"]),
 ]
+
+
+class SignInThrottle:
+    """Failed sign-ins, counted per email and per client address over a sliding window.
+
+    Past `max_failures` in `window_seconds` for either key, sign-in is refused (even with the
+    right password) until the oldest failure leaves the window, so guessing a password is slow
+    and spraying one password across many accounts is too. In memory, per API process: with
+    several API replicas each counts on its own, which still caps guessing per replica.
+    """
+
+    def __init__(self, max_failures: int = 10, window_seconds: int = 900, clock=time.monotonic):
+        self.max_failures = max_failures
+        self.window = window_seconds
+        self.clock = clock
+        self._failures: dict[str, deque[float]] = {}
+
+    def _recent(self, key: str) -> deque[float]:
+        q = self._failures.get(key)
+        if q is None:
+            return deque()
+        cutoff = self.clock() - self.window
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if not q:
+            del self._failures[key]
+        return q
+
+    @staticmethod
+    def keys(email: str, client: str | None) -> list[str]:
+        keys = [f"email:{email.strip().lower()}"]
+        if client:
+            keys.append(f"client:{client}")
+        return keys
+
+    def retry_after(self, email: str, client: str | None) -> int:
+        """Seconds until a sign-in for this email from this client is allowed; 0 if it is now."""
+        wait = 0.0
+        for key in self.keys(email, client):
+            q = self._recent(key)
+            if len(q) >= self.max_failures:
+                wait = max(wait, q[len(q) - self.max_failures] + self.window - self.clock())
+        return max(0, int(wait + 0.999))
+
+    def failed(self, email: str, client: str | None) -> None:
+        now = self.clock()
+        for key in self.keys(email, client):
+            self._recent(key)
+            self._failures.setdefault(key, deque()).append(now)
+        if len(self._failures) > 100_000:      # a flood of made-up emails: forget the oldest
+            for key in list(self._failures)[:50_000]:
+                del self._failures[key]
+
+    def succeeded(self, email: str) -> None:
+        self._failures.pop(self.keys(email, None)[0], None)

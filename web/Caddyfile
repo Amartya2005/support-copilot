@@ -4,7 +4,7 @@
 	admin off
 }
 
-:80 {
+{$SITE_ADDRESS::80} {
 	encode zstd gzip
 
 	# Server-sent events: pass every chunk through at once.
