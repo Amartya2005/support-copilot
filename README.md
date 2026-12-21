@@ -555,7 +555,9 @@ localhost: reach Mailpit, the simulated systems or Langfuse over SSH
 24 GB RAM at no cost, enough for `config/models.cpu.yaml`. `deploy/server.sh` sees the ARM
 processor and adds `deploy/compose.arm.yml`, which serves the reranker with llama.cpp (the
 reranker's usual server has no ARM build) and opens HTTP and HTTPS in the image's iptables
-rules.
+rules. On the same 30 knowledge-base passages and five queries, llama.cpp's scores (8-bit
+model, mapped through a sigmoid) matched text-embeddings-inference's within 0.06 (0.0014 on
+average), with the same top passage for every query.
 
 1. Sign up at cloud.oracle.com (a card is asked for to verify you; Always Free resources are
    not charged). Pick a home region with A1 capacity: it cannot be changed later.
