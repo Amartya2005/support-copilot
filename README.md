@@ -824,3 +824,7 @@ src/copilot/
 tests/
 web/                         the manager console (Vite, React, TypeScript, ECharts); Caddy serves it
 ```
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
